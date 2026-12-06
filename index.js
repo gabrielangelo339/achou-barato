@@ -1,0 +1,342 @@
+// Achou Barato — Cloudflare Worker (plano gratuito, sem cartão).
+//
+// Mesmo servidor do server.js (Node/Render), reescrito para o formato
+// Worker: um único fetch handler, fetch nativo, zero dependências de Node
+// (sem fs/http/path). O frontend é servido via Static Assets (public/,
+// binding ASSETS no wrangler.toml); este Worker só atende /api/*.
+//
+// Como a busca funciona (igual ao comparador do Muse, sem as ferramentas
+// internas dele):
+//   1. Serper Search API (https://google.serper.dev/search) — 4 consultas por
+//      busca: genérica + oferta + lojas nomeadas + rodada site:.
+//      Chave em SERPER_API_KEY (secret do Worker — nunca no código nem no
+//      repositório; plano gratuito: 2.500 créditos, sem cartão;
+//      1 crédito por consulta; com cache de 6h, ~625 buscas novas/mês).
+//   2. Extração de preço por regex (R$ ...) a partir de título/conteúdo dos
+//      resultados — nunca inventa preço: só entra oferta com preço explícito.
+//   3. Agrupamento por produto (mesmo modelo/variante) e menor preço em destaque.
+//   4. Reescrita de afiliado em TODOS os botões de compra (regra do Gabriel):
+//        Amazon  -> tag=achadosgab89-20
+//        Shopee  -> utm_source=an_gabrieltaty&utm_medium=affiliates
+//        Magalu  -> magazineluiza.com.br/... vira magazinevoce.com.br/achadosdogab89/...
+//        Mercado Livre -> link do produto + perfil gabrielangelo339
+//      Links de afiliado por produto (38 links gerados nos portais em
+//      2026-12-06) têm prioridade sobre a reescrita.
+//   5. Cache de 6h (igual ao comparador): em memória por isolate do Worker.
+//      Opcional: KV (binding SEARCH_CACHE no wrangler.toml) — se existir,
+//      o cache também é persistido no KV e compartilhado entre isolates.
+//
+// O que NÃO funciona aqui (limites honestos):
+//   - A API pública do Mercado Livre (api.mercadolibre.com) devolve 403
+//     sem token de app autenticado — testado em 2026-12-06. Ofertas do ML
+//     chegam via Serper (trechos de busca com preço), não pela API oficial.
+//   - Sem SERPER_API_KEY, /api/search responde 503 explicando o que falta;
+//     o frontend então mostra os links de afiliado por produto do catálogo.
+//   - Cache em memória é por isolate: cada datacenter/isolate novo começa
+//     vazio e a primeira busca do termo gasta créditos de novo. Com KV
+//     (opcional) o cache passa a ser compartilhado.
+
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h, igual ao comparador
+const CACHE_TTL_S = 6 * 60 * 60;
+
+const AFFILIATES = {
+  amazonTag: "achadosgab89-20",
+  shopeeCode: "gabrieltaty",
+  magaluStore: "achadosdogab89",
+  mlProfile: "gabrielangelo339",
+};
+
+// ---------- dados ----------
+// 38 links de afiliado por produto gerados nos portais em 2026-12-06
+// (16 Shopee, 6 Mercado Livre, 9 Amazon, 7 Magalu). Copiados exatamente de
+// data/affiliate-links.json — este arquivo é a fonte; manter os dois iguais.
+const affiliateLinks = [
+  { store: 'shopee', name: 'Iphone 13 128gb Original — R$ 2.450,00 — comissão 7%', url: 'https://s.shopee.com.br/907Km2Mi3c' },
+  { store: 'shopee', name: 'Iphone 13 pro/13 Pro Max 128gb Original — R$ 3.150,00 — comissão 7%', url: 'https://s.shopee.com.br/9AQkyLmKrj' },
+  { store: 'shopee', name: 'IPhone 11 128gb/64gb Original — R$ 1.800,00 — comissão 7%', url: 'https://s.shopee.com.br/2LaQpnYPvG' },
+  { store: 'shopee', name: 'Apple iPhone 16e 6,1" 48MP iOS 5G — R$ 3.617,78 — comissão 4%', url: 'https://s.shopee.com.br/5fqsnvhj5F' },
+  { store: 'shopee', name: 'Air Fryer Oven Philco 11L PFR2000P — R$ 349,90 — comissão 3%', url: 'https://s.shopee.com.br/1CW3XXgzn' },
+  { store: 'shopee', name: 'Fritadeira Air Fryer Itatiaia 3,5L — R$ 179,87 — comissão 7%', url: 'https://s.shopee.com.br/3g5oQHjiev' },
+  { store: 'shopee', name: 'Fritadeira Elétrica 4L com Cesto de Vidro 1500W AFV-101 — R$ 374,99 — comissão 12%', url: 'https://s.shopee.com.br/1W1JqJEJLJ' },
+  { store: 'shopee', name: 'Console PlayStation 5 Slim Edição Digital 825GB - PS5 — R$ 9.999,00 — comissão 3%', url: 'https://s.shopee.com.br/1Lhte1jTaZ' },
+  { store: 'shopee', name: 'Suporte para Ps5 Playstation 5 Base Vertical Slim Fat Pro Mesa Dock — R$ 13,99 — comissão 10%', url: 'https://s.shopee.com.br/2LaQps64IV' },
+  { store: 'shopee', name: 'Base Carregador Para 2 Controles PS5 — R$ 41,55 — comissão 3%', url: 'https://s.shopee.com.br/4fyLcAJ7A2' },
+  { store: 'shopee', name: 'Senbenbao X55 Fones De Ouvido TWS — R$ 20,37 — comissão 13%', url: 'https://s.shopee.com.br/LpMSDzbdG' },
+  { store: 'shopee', name: 'Fone de ouvido Bluetooth Sem Fio Headphone Bluetooth Recarregável P9 Air Top Casual Esportivo — R$ 24,87 — comissão 6%', url: 'https://s.shopee.com.br/6fjPzrt5vi' },
+  { store: 'shopee', name: 'Jogo de Panelas 11 Peças Antiaderente Marrom Estampada Premium Panela de Pressão 4,3L — R$ 419,90 — comissão 9%', url: 'https://s.shopee.com.br/8VB4BFyuT5' },
+  { store: 'shopee', name: 'Jogo de Panela Antiaderente 10 Pçs Panela de Pressão 2,5L — R$ 359,99 — comissão 11%', url: 'https://s.shopee.com.br/9AQkyUDyFU' },
+  { store: 'shopee', name: 'KIT Skin Care ANTI OLEOSIDADE + Skin Care ANTI ACNE - KIT facial RHENUKS c/ 4 itens cada — R$ 60,00 — comissão 7%', url: 'https://s.shopee.com.br/qld3C0tFa' },
+  { store: 'shopee', name: 'Beleza e Autocuidado Kit Skincare Mãe Eu Amo Você — R$ 36,73 — comissão 18%', url: 'https://s.shopee.com.br/40iep161N0' },
+  { store: 'mercadolivre', name: 'Apple iPhone 15 (128 GB) - Preto - Loja Oficial Apple — R$ 3.615,84 no Pix ou R$ 3.888 em 10x', url: 'https://meli.la/2hHPRfg' },
+  { store: 'mercadolivre', name: 'Fritadeira sem óleo air fryer 4L Mondial 1500W AFN-40-BFT — R$ 361,87 no Pix ou R$ 402,08 em 8x', url: 'https://meli.la/2NBfXhz' },
+  { store: 'mercadolivre', name: 'Console PlayStation 5 Slim Digital - Pacote Astro Bot e Gran Turismo 7 - Branco — R$ 5.990,03 no Pix ou R$ 6.000,', url: 'https://meli.la/2tm2duo' },
+  { store: 'mercadolivre', name: 'Amazon Echo Dot 5ª Geração Smart Speaker com Alexa Preto — R$ 429 no Pix ou R$', url: 'https://meli.la/2frmZPb' },
+  { store: 'mercadolivre', name: 'Conjunto Panelas Antiaderente 10 Peças Teflon (Essenza Di Chef) — R$ 178,99 no Pix ou R$ 188,', url: 'https://meli.la/1WQy5Ph' },
+  { store: 'mercadolivre', name: 'Protetor Solar Facial Antioleosidade FPS 80 Anthelios La Roche-Posay 40g — R$ 83,', url: 'https://meli.la/2KS2cJV' },
+  { store: 'amazon', name: 'Apple iPhone 15 (128 GB) — Preto — R$ 4.195,', url: 'https://www.amazon.com.br/dp/B0CP69NT2N/ref=cm_sw_r_as_gl_apa_gl_i_dl_NFTPBTPPSJX5DXZC0KM5?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Apple iPhone 15 (256 GB) — Preto — R$ 4.535,', url: 'https://www.amazon.com.br/dp/B0CP6CJ8JG/ref=cm_sw_r_as_gl_apa_gl_i_dl_REH7EEGWHSESZQ3ARCW5?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Fritadeira Elétrica sem óleo Air Fryer 3L 1200W Multi GO250 — R$ 177,', url: 'https://www.amazon.com.br/dp/B0FJ8Z6VKB/ref=cm_sw_r_as_gl_apa_gl_i_dl_P8JF3QAYT6SEE22TRK1Z?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Fritadeira Sem Óleo Air Fryer Eos Chef Gourmet 6.2 Litros — R$ 199,', url: 'https://www.amazon.com.br/dp/B0DMPWTG5Z/ref=cm_sw_r_as_gl_apa_gl_i_5NMZ3Q5JQRYYS380YA6H?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Air Fryer Fritadeira Elétrica Digital Touch Lume 5.5L Gaabor — R$ 292,', url: 'https://www.amazon.com.br/dp/B0CK63CDWB/ref=as_li_ss_tl?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Electrolux Fritadeira Elétrica Air fryer 6,5L EAF50 — R$ 313,', url: 'https://www.amazon.com.br/dp/B0BF7GG972/ref=as_li_ss_tl?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'PlayStation 5 Slim Digital 825GB – Pacote ASTRO BOT e Gran Turismo 7 — R$ 2.789,07 (preço da busca; conferir na página)', url: 'https://www.amazon.com.br/ps5-Games/s?k=ps5&rh=n%3A20971488011&tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Console PlayStation 5 Pro — R$ 5.799,', url: 'https://www.amazon.com.br/stores/PlayStation/page/D23A0F3C-E539-42C9-91BD-C0C4C78897C1?tag=achadosgab89-20' },
+  { store: 'amazon', name: 'Echo Dot (Geração mais recente) - Cor Branca — R$ 379,', url: 'https://www.amazon.com.br/dp/B09B8XVSDP/ref=as_li_ss_tl?tag=achadosgab89-20' },
+  { store: 'magalu', name: 'Apple iPhone 15 de 128GB - Azul — R$ 4.354,31 ou R$ 3.918,88 no Pix', url: 'https://magazineluiza.onelink.me/589508454/ajn7xel9' },
+  { store: 'magalu', name: 'Air Fryer Ultra AF-UT-01 Preta com Timer 3,2L — R$ 199,89 ou R$ 189,90 no Pix', url: 'https://magazineluiza.onelink.me/589508454/34uw6cfq' },
+  { store: 'magalu', name: 'Fórmula Infantil Nestogeno 0 a 6 meses - 800g (Nestlé) — R$ 65,99 no Pix', url: 'https://magazineluiza.onelink.me/589508454/1r53fw0e' },
+  { store: 'magalu', name: 'Console Sony PlayStation 5, Com Leitor de Discos, SSD 1TB, Controle Sem Fio DualSense + 2 Jogos — R$ 5.881,18 ou R$ 5.86', url: 'https://magazineluiza.onelink.me/589508454/2lpl2lfw' },
+  { store: 'magalu', name: 'Smart TV Samsung 43" Full HD LED Tizen LS43F6000 — R$ 1.899,00 ou R$ 1.804,05 no Pix', url: 'https://magazineluiza.onelink.me/589508454/mn6uxnsy' },
+  { store: 'magalu', name: 'Sofá Retrátil Reclinável 3 Lugares Suede - Phormatta Evolution SMP, Cinza — R$ 1.299,90 ou R$ 1.234,91 no Pix', url: 'https://magazineluiza.onelink.me/589508454/5txqo573' },
+  { store: 'magalu', name: 'Secador de Cabelo Taiff Style Preto 2000W - 2 Velocidades — R$ 210,42 ou R$ 199,90 no Pix', url: 'https://magazineluiza.onelink.me/589508454/s8icbvhh' },
+];
+
+// ---------- cache (memória por isolate + KV opcional) ----------
+const memCache = new Map(); // key -> { at, products }
+
+async function cacheGet(env, key) {
+  const hit = memCache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_TTL_MS) return hit;
+  if (env.SEARCH_CACHE) {
+    try {
+      const raw = await env.SEARCH_CACHE.get(`search:${key}`);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Date.now() - parsed.at < CACHE_TTL_MS) {
+          memCache.set(key, parsed);
+          return parsed;
+        }
+      }
+    } catch { /* KV indisponível: segue só com a memória */ }
+  }
+  return null;
+}
+
+async function cachePut(env, key, value) {
+  memCache.set(key, value);
+  if (env.SEARCH_CACHE) {
+    try {
+      await env.SEARCH_CACHE.put(`search:${key}`, JSON.stringify(value), { expirationTtl: CACHE_TTL_S });
+    } catch { /* KV indisponível: segue só com a memória */ }
+  }
+}
+
+// ---------- lojas ----------
+const RETAILERS = [
+  { host: 'amazon.com.br', store: 'Amazon' },
+  { host: 'magazineluiza.com.br', store: 'Magazine Luiza' },
+  { host: 'mercadolivre.com.br', store: 'Mercado Livre' },
+  { host: 'shopee.com.br', store: 'Shopee' },
+  { host: 'casasbahia.com.br', store: 'Casas Bahia' },
+  { host: 'kabum.com.br', store: 'KaBuM!' },
+  { host: 'americanas.com.br', store: 'Americanas' },
+  { host: 'fastshop.com.br', store: 'Fast Shop' },
+  { host: 'carrefour.com.br', store: 'Carrefour' },
+  { host: 'drogasil.com.br', store: 'Drogasil' },
+  { host: 'drogaraia.com.br', store: 'Droga Raia' },
+  { host: 'paguemenos.com.br', store: 'Pague Menos' },
+  { host: 'panvel.com', store: 'Panvel' },
+];
+function storeFromUrl(url) {
+  try {
+    const host = new URL(url).hostname.replace(/^www\./, '');
+    return RETAILERS.find((r) => host === r.host || host.endsWith('.' + r.host))?.store || null;
+  } catch { return null; }
+}
+function isProductPage(url) {
+  // Página de busca/categoria de loja não é página de produto.
+  try {
+    const u = new URL(url);
+    if (u.hostname.startsWith('lista.')) return false;
+    if (/^\/(s|busca|search|pesquisa)\/?$/.test(u.pathname)) return false;
+    if (u.searchParams.has('k') && !u.pathname.includes('/dp/')) return false;
+    return true;
+  } catch { return false; }
+}
+
+// ---------- reescrita de afiliado (TODO botão de compra passa por aqui) ----------
+function affiliateUrl(url, store) {
+  try {
+    const u = new URL(url);
+    if (store === 'Amazon') {
+      u.searchParams.set('tag', AFFILIATES.amazonTag);
+      return u.toString();
+    }
+    if (store === 'Shopee') {
+      u.searchParams.set('utm_source', `an_${AFFILIATES.shopeeCode}`);
+      u.searchParams.set('utm_medium', 'affiliates');
+      return u.toString();
+    }
+    if (store === 'Magazine Luiza') {
+      // Oferta da Magalu sai pela loja do Gabriel no Magazine Você.
+      return `https://www.magazinevoce.com.br/${AFFILIATES.magaluStore}${u.pathname}${u.search}`;
+    }
+    return u.toString(); // Mercado Livre: URL do produto; perfil no campo profileUrl
+  } catch { return url; }
+}
+function productAffiliateLink(productName, store) {
+  const key = normalize(productName);
+  const hit = affiliateLinks.find(
+    (l) => l.store === storeKey(store) && normalize(l.name).includes(key.slice(0, 18)),
+  );
+  return hit?.url || null;
+}
+function storeKey(store) {
+  return { 'Amazon': 'amazon', 'Shopee': 'shopee', 'Magazine Luiza': 'magalu', 'Mercado Livre': 'mercadolivre' }[store] || store.toLowerCase();
+}
+
+// ---------- normalização / agrupamento (mesma regra do comparador) ----------
+function normalize(s) {
+  return (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/(\d+)\s*(gb|tb|mb|kg|ml|l|pol|hz|w|v)\b/g, '$1$2')
+    .replace(/[^a-z0-9]+/g, ' ').trim();
+}
+function specTokens(name) {
+  return new Set(normalize(name).split(' ').filter((t) => /\d/.test(t)));
+}
+function sameProduct(a, b) {
+  if (normalize(a) === normalize(b)) return true;
+  const sa = specTokens(a), sb = specTokens(b);
+  if (sa.size !== sb.size || ![...sa].every((t) => sb.has(t))) return false;
+  const ta = new Set(normalize(a).split(' ').filter(Boolean));
+  const tb = new Set(normalize(b).split(' ').filter(Boolean));
+  let inter = 0; for (const t of ta) if (tb.has(t)) inter++;
+  const union = new Set([...ta, ...tb]).size;
+  return union > 0 && inter / union >= 0.5;
+}
+
+// ---------- extração de preço (regex, sem LLM) ----------
+const PRICE_RE = /R\$\s?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+(?:\.\d{3})+)/g;
+function parsePrice(text) {
+  const m = [...(text || '').matchAll(PRICE_RE)];
+  if (!m.length) return null;
+  const prices = m.map((x) => parseFloat(x[1].replace(/\./g, '').replace(',', '.'))).filter((v) => v > 0);
+  return prices.length ? Math.min(...prices) : null; // menor preço citado
+}
+function cleanName(title) {
+  return title.replace(/\s*[-|–]\s*(Amazon|Magazine Luiza|Mercado Livre|Shopee|Casas Bahia|KaBuM!).*$/i, '')
+    .replace(/R\$\s?[\d.,]+/g, '').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+// ---------- busca ao vivo (Serper) ----------
+// Serper: POST https://google.serper.dev/search, header X-API-KEY,
+// body { q, gl: "br", hl: "pt-br", num: 10 }.
+// Resposta: { organic: [{ title, link, snippet, ... }], ... }.
+// Serper não tem include_domains como a Tavily: as rodadas usam o termo
+// + nome da loja, e o filtro por loja é feito depois, pela URL.
+async function serperSearch(query, key) {
+  const res = await fetch('https://google.serper.dev/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
+    body: JSON.stringify({ q: query, gl: 'br', hl: 'pt-br', num: 10 }),
+  });
+  if (!res.ok) throw new Error(`Serper HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.organic || []).map((r) => ({
+    title: r.title || '',
+    url: r.link || '',
+    content: r.snippet || '',
+  }));
+}
+
+async function liveSearch(query, key) {
+  const rounds = [
+    `${query} preço comprar Brasil menor preço`,
+    `${query} oferta loja online preço reais`,
+    `${query} Amazon Magazine Luiza Mercado Livre Shopee preço comprar`,
+    `${query} site:magazineluiza.com.br OR site:mercadolivre.com.br ${query} preço`,
+  ];
+  const seen = new Set(); const rows = [];
+  for (const q of rounds) {
+    const results = await serperSearch(q, key).catch(() => []);
+    for (const r of results) {
+      if (r.url && !seen.has(r.url)) { seen.add(r.url); rows.push(r); }
+    }
+    if (rows.length >= 25) break; // já tem material suficiente
+  }
+  // Extrai ofertas: só entra o que tem preço explícito no título/conteúdo.
+  const groups = [];
+  for (const r of rows) {
+    const store = storeFromUrl(r.url);
+    if (!store || !isProductPage(r.url)) continue;
+    const price = parsePrice(`${r.title} ${r.content || ''}`);
+    if (!price) continue;
+    const name = cleanName(r.title);
+    if (!name || name.length < 4) continue;
+    let g = groups.find((x) => sameProduct(x.name, name));
+    if (!g) { g = { name, offers: [] }; groups.push(g); }
+    if (!g.offers.some((o) => o.store === store)) {
+      const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
+      g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
+        mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
+    } else {
+      const prev = g.offers.find((o) => o.store === store);
+      if (price < prev.price) prev.price = price;
+    }
+  }
+  return groups
+    .filter((g) => g.offers.length > 0)
+    .map((g) => {
+      const offers = g.offers.sort((a, b) => a.price - b.price);
+      const lowest = offers[0].price, highest = offers[offers.length - 1].price;
+      return { ...g, offers, lowestPrice: lowest, highestPrice: highest,
+        saving: Math.round((highest - lowest) * 100) / 100, offerCount: offers.length };
+    })
+    .sort((a, b) => b.saving - a.saving || b.offerCount - a.offerCount || a.lowestPrice - b.lowestPrice)
+    .slice(0, 10);
+}
+
+// ---------- respostas ----------
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+  });
+}
+
+// ---------- Worker ----------
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (url.pathname === '/api/health') {
+      return json({ ok: true, runtime: 'cloudflare-worker', serperConfigured: Boolean(env.SERPER_API_KEY), affiliateLinks: affiliateLinks.length });
+    }
+
+    if (url.pathname === '/api/search') {
+      const q = (url.searchParams.get('q') || '').trim();
+      if (!q) return json({ error: 'Informe q=' }, 400);
+      if (!env.SERPER_API_KEY) {
+        return json({ error: 'Busca ao vivo indisponível: falta a chave SERPER_API_KEY no servidor.', products: [] }, 503);
+      }
+      const key = q.toLowerCase();
+      const hit = await cacheGet(env, key);
+      if (hit) return json({ query: q, cached: true, products: hit.products });
+      try {
+        const products = await liveSearch(q, env.SERPER_API_KEY);
+        // Grava o cache sem bloquear a resposta.
+        ctx.waitUntil(cachePut(env, key, { at: Date.now(), products }));
+        return json({ query: q, cached: false, products });
+      } catch (e) {
+        return json({ error: `Falha na busca ao vivo: ${e.message}`, products: [] }, 502);
+      }
+    }
+
+    if (url.pathname === '/api/affiliate-links') {
+      return json(affiliateLinks);
+    }
+
+    // Frontend estático (public/) via Static Assets.
+    if (env.ASSETS) {
+      const asset = await env.ASSETS.fetch(request);
+      // O binding de assets responde 404 para o que não existe; devolve
+      // o index para rotas sem arquivo (o site é de página única).
+      if (asset.status === 404 && !url.pathname.startsWith('/api/')) {
+        return env.ASSETS.fetch(new Request(new URL('/', request.url), request));
+      }
+      return asset;
+    }
+
+    return new Response('Não encontrado', { status: 404 });
+  },
+};
