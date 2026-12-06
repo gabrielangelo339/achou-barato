@@ -1,0 +1,18 @@
+# Render — deploy do Achou Barato (plano gratuito, sem cartão).
+# Como usar: subir este diretório para um repositório no GitHub e, no painel
+# do Render, New > Web Service > conectar o repositório. O Render detecta
+# Node, roda `npm install` (sem dependências) e `npm start`.
+# Depois, em Environment, criar a variável SERPER_API_KEY (ver .env.example).
+services:
+  - type: web
+    name: achou-barato
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SERPER_API_KEY
+        sync: false
