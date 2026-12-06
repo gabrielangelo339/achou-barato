@@ -1,0 +1,25 @@
+# Cloudflare Workers — deploy do Achou Barato (plano gratuito, sem cartão).
+# Como usar:
+#   1. npx wrangler login            (entra com a conta Cloudflare gratuita)
+#   2. npx wrangler secret put SERPER_API_KEY   (cola a chave da Serper;
+#      nunca vai para o repositório nem para este arquivo)
+#   3. npx wrangler deploy           (publica em https://achou-barato.<seu-subdomínio>.workers.dev)
+# Teste local: npx wrangler dev  (usa .dev.vars para a chave, se existir)
+# Domínio próprio depois: npx wrangler deploy + rota no painel Cloudflare.
+name = "achou-barato"
+main = "src/index.js"
+compatibility_date = "2026-12-06"
+
+# Frontend estático (public/index.html) servido pelo Worker via Assets.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+# Cache compartilhado entre isolates (OPCIONAL — sem ele, o cache é só
+# em memória por isolate e funciona do mesmo jeito).
+# Para ativar:
+#   npx wrangler kv namespace create SEARCH_CACHE
+#   ...e descomentar as linhas abaixo com o id retornado.
+# [[kv_namespaces]]
+# binding = "SEARCH_CACHE"
+# id = "COLAR_O_ID_DO_KV_AQUI"
