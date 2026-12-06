@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Achou Barato — Compare preços e pague o menor</title>
+<style>
+  :root{--green:#0b3d2e;--gold:#c9a227;--bg:#f7f5f0;--card:#fff;--text:#1c1c1c;--muted:#6b6b6b}
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+  header{background:var(--green);color:#fff;padding:28px 16px 20px;border-bottom:4px solid var(--gold)}
+  .wrap{max-width:1240px;margin:0 auto;padding:0 16px}
+  h1{font-family:Georgia,serif;margin:0;font-size:34px} header p{margin:6px 0 0;opacity:.9}
+  .search{display:flex;gap:8px;margin:20px 0;flex-wrap:wrap}
+  .search input{flex:1;min-width:220px;padding:16px;font-size:17px;border:2px solid #ddd;border-radius:12px}
+  .search button{padding:16px 24px;font-size:17px;border:0;border-radius:12px;background:var(--green);color:#fff;cursor:pointer}
+  .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
+  @media(max-width:1023px){.grid{grid-template-columns:repeat(2,1fr)}}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}h1{font-size:28px}}
+  .card{background:var(--card);border-radius:16px;padding:18px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
+  .card h2{font-size:18px;margin:0 0 4px}
+  .lowest{font-size:26px;font-weight:800;color:var(--green)}
+  .badge{display:inline-block;background:var(--gold);color:#fff;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:8px}
+  .offer{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;border-top:1px solid #eee}
+  .offer a{background:var(--green);color:#fff;text-decoration:none;padding:10px 16px;border-radius:10px;font-weight:700;white-space:nowrap}
+  .price{font-weight:800}
+  #status{color:var(--muted);margin:8px 0 16px}
+  footer{margin:40px 0 24px;color:var(--muted);font-size:13px;text-align:center}
+  .live{margin:16px 0;padding:16px;background:#fff8e1;border:1px solid #f0d98c;border-radius:12px}
+  .live a{color:var(--green);font-weight:700}
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <h1>Achou Barato</h1>
+  <p>Preços lado a lado na Amazon, Magalu, Mercado Livre e Shopee — pague o menor.</p>
+</div></header>
+<main class="wrap">
+  <form class="search" id="f">
+    <input id="q" type="search" placeholder="Buscar produto — ex.: esmalte, iPhone 15, air fryer" autocomplete="off">
+    <button type="submit">Comparar preços</button>
+  </form>
+  <p id="status">Digite um produto e compare o preço ao vivo nas lojas.</p>
+  <div id="results" class="grid"></div>
+  <div id="live"></div>
+</main>
+<footer>Os links de compra podem gerar comissão para o Achou Barato, sem custo extra para você. Preços buscados ao vivo nas lojas.</footer>
+<script>
+const fmt = v => v.toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+const stores = {Amazon:'https://www.amazon.com.br/s?k=', 'Magazine Luiza':'https://www.magazinevoce.com.br/achadosdogab89/busca/', 'Mercado Livre':'https://lista.mercadolivre.com.br/', 'Shopee':'https://shopee.com.br/search?keyword='};
+document.getElementById('f').addEventListener('submit', async e => {
+  e.preventDefault();
+  const q = document.getElementById('q').value.trim();
+  if(!q) return;
+  const st = document.getElementById('status'), res = document.getElementById('results'), live = document.getElementById('live');
+  st.textContent = 'Buscando "'+q+'" ao vivo nas lojas…'; res.innerHTML=''; live.innerHTML='';
+  try {
+    const r = await fetch('/api/search?q='+encodeURIComponent(q));
+    const data = await r.json();
+    if(!r.ok) throw new Error(data.error || 'Falha na busca');
+    if(!data.products.length){
+      st.textContent = 'Nenhuma oferta com preço encontrado para "'+q+'" agora. Tente buscar direto nas lojas:';
+      live.innerHTML = '<div class="live">'+Object.entries(stores).map(([s,u])=>`<p>🔎 <a target="_blank" rel="noopener" href="${u}${encodeURIComponent(q)}">${s} — buscar "${q}"</a></p>`).join('')+'</div>';
+      return;
+    }
+    st.textContent = data.products.length+' produto(s) com preço comparado'+(data.cached?' (do cache recente)':' (ao vivo)')+':';
+    res.innerHTML = data.products.map(p=>`
+      <article class="card">
+        <span class="badge">MENOR PREÇO ${fmt(p.lowestPrice)}</span>
+        <h2>${p.name}</h2>
+        <p>${p.offerCount} loja(s) · economize até ${fmt(p.saving)}</p>
+        ${p.offers.map(o=>`<div class="offer"><span>${o.store}<br><span class="price">${fmt(o.price)}</span></span><a target="_blank" rel="noopener sponsored" href="${o.url}">Comprar</a></div>`).join('')}
+      </article>`).join('');
+  } catch(err){
+    st.textContent = 'Não consegui buscar agora: '+err.message;
+    live.innerHTML = '<div class="live">'+Object.entries(stores).map(([s,u])=>`<p>🔎 <a target="_blank" rel="noopener" href="${u}${encodeURIComponent(q)}">${s} — buscar "${q}"</a></p>`).join('')+'</div>';
+  }
+});
+</script>
+</body>
+</html>
