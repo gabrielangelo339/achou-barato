@@ -7,28 +7,34 @@
 //
 // Como a busca funciona (igual ao comparador do Muse, sem as ferramentas
 // internas dele):
-//   1. Serper Search API (https://google.serper.dev/search) — 12 consultas
-//      orgânicas por busca (busca intensa, com ênfase nas lojas afiliadas):
-//      genérica + oferta + "menor preço" + "oferta" + DUAS rodadas site:
-//      por loja afiliada (amazon.com.br, magazineluiza.com.br,
-//      mercadolivre.com.br, shopee.com.br) — uma com "preço" e outra com
-//      "menor preço". As rodadas das lojas afiliadas rodam ANTES das
-//      genéricas de oferta, para as ofertas afiliadas não serem "empurradas"
-//      para fora pelo teto de linhas coletadas. Lojas sem afiliado
+//   1. Serper Shopping API (https://google.serper.dev/shopping) — FONTE
+//      PRIMÁRIA, 1 consulta por busca: devolve resultados estruturados
+//      (título, preço, loja, link e FOTO REAL do produto). É ela que
+//      permite comparar o mesmo produto entre lojas e mostrar foto em
+//      quase todos os produtos. Se ela falhar ou voltar vazia, o orgânico
+//      abaixo assume sozinho. O endpoint existe: sem chave devolve 403,
+//      igual ao /search (testado em 2026-12-07; um caminho inexistente
+//      devolveria 404).
+//   1a. Serper Search API (https://google.serper.dev/search) — 8 rodadas
+//      site: por loja afiliada (amazon.com.br, magazineluiza.com.br,
+//      mercadolivre.com.br, shopee.com.br — duas por loja, "preço" e
+//      "menor preço"), como complemento do shopping. Lojas sem afiliado
 //      (Americanas, Casas Bahia etc.) NÃO são tiradas: continuam aparecendo
 //      na comparação, mas nenhuma oferta afiliada é descartada por
 //      deduplicação ou pelo filtro de preço absurdo em favor de uma
 //      não-afiliada. Chave em SERPER_API_KEY (secret do Worker — nunca no
 //      código nem no repositório; plano gratuito: 2.500 créditos, sem cartão;
-//      1 crédito por consulta; com cache de 6h, ~190 buscas novas/mês
-//      (12 orgânicas + 1 de imagens = 13 créditos por busca nova).
-//   1b. Serper Images API (https://google.serper.dev/images) — 1 consulta
-//      extra por busca com a mesma chave: a busca orgânica da Serper NÃO
-//      devolve imagem, então as fotos vêm daqui. Só é usada a primeira
-//      imagem cujo título/link bata com o produto; sem correspondência,
-//      image fica null e o frontend mostra o placeholder da categoria.
-//   2. Extração de preço por regex (R$ ...) a partir de título/conteúdo dos
-//      resultados — nunca inventa preço: só entra oferta com preço explícito.
+//      1 crédito por consulta; com cache de 6h, ~250 buscas novas/mês
+//      (1 shopping + 8 orgânicas + 1 de imagens = 10 créditos por busca nova).
+//   1b. Serper Images API (https://google.serper.dev/images) — no máximo
+//      1 consulta por busca com a mesma chave, SÓ para os produtos que
+//      ficaram sem foto depois do shopping e do orgânico (a foto do
+//      resultado de compras/orgânico tem prioridade: é a foto real da
+//      loja). Sem correspondência, image fica null e o frontend mostra o
+//      placeholder da categoria.
+//   2. Preço: estruturado do shopping quando vem dele; senão, extração
+//      por regex (R$ ...) a partir de título/conteúdo dos resultados —
+//      nunca inventa preço: só entra oferta com preço explícito.
 //      Filtros de qualidade: páginas de busca/categoria (ex.: /busca/,
 //      /categoria/, /s?k=, lista.mercadolivre.com.br) são SEMPRE descartadas
 //      — se a loja só tiver listagem, ela fica de fora daquele produto;
@@ -170,6 +176,19 @@ function storeFromUrl(url) {
     return RETAILERS.find((r) => host === r.host || host.endsWith('.' + r.host))?.store || null;
   } catch { return null; }
 }
+// O shopping devolve o nome da loja em `source` ("Amazon.com.br"): usa
+// ele quando o link não permite identificar a loja pela URL.
+function storeFromSource(source) {
+  if (!source) return null;
+  const s = source.toLowerCase();
+  for (const r of RETAILERS) if (s.includes(r.host) || s.includes(r.store.toLowerCase())) return r.store;
+  return null;
+}
+// Foto: shopping (3) > orgânico (2) > API de imagens (1). A foto do
+// resultado de compras é a foto real da loja e sempre ganha.
+function setGroupImage(g, image, rank) {
+  if (image && rank > (g.imageRank || 0)) { g.image = image; g.imageRank = rank; }
+}
 // ---------- filtros de qualidade da busca ----------
 // Página de busca/categoria (não é página de produto): /busca/, /search,
 // /pesquisa/, /categoria/, /category/, /departamento/, /s?k= (Amazon),
@@ -189,13 +208,25 @@ function isListingPage(url) {
 
 // Título genérico: só o nome da loja, "Loja Oficial", "em Promoção" sozinho
 // etc. — não diz qual é o produto, então o resultado é descartado.
-const GENERIC_WORDS = new Set(['loja', 'oficial', 'promocao', 'promoção', 'oferta', 'ofertas', 'em', 'desconto', 'descontos', 'comprar', 'online', 'brasil', 'melhor', 'preco', 'preço', 'menor', 'site']);
-function isGenericTitle(name, store) {
+const GENERIC_WORDS = new Set(['loja', 'oficial', 'promocao', 'promoção', 'oferta', 'ofertas', 'em', 'desconto', 'descontos', 'comprar', 'online', 'brasil', 'melhor', 'preco', 'preço', 'menor', 'site', 'lojas', 'vendedor', 'seller']);
+// Cores não distinguem o produto na comparação (iPhone 15 Preto na
+// Amazon e Azul na Magalu são o mesmo modelo): saem da assinatura de
+// agrupamento, para não separar o mesmo produto por cor.
+const COLOR_WORDS = new Set(['preto', 'preta', 'branco', 'branca', 'azul', 'rosa', 'vermelho', 'vermelha', 'verde', 'amarelo', 'amarela', 'cinza', 'dourado', 'dourada', 'prateado', 'prateada', 'roxo', 'roxa', 'laranja', 'marrom', 'bege', 'lilas', 'lilás', 'nude', 'transparente', 'incolor', 'grafite', 'prata', 'ouro', 'chumbo', 'coral', 'vinho', 'bordo', 'turquesa', 'salmão', 'salmao', 'creme', 'offwhite', 'multicolor', 'colorido', 'colorida']);
+function isGenericTitle(name, store, query = '') {
   const tokens = normalize(name).split(' ').filter(Boolean);
   if (!tokens.length) return true;
   const storeTokens = new Set(normalize(store).split(' ').filter(Boolean));
   const meaningful = tokens.filter((t) => !GENERIC_WORDS.has(t) && !storeTokens.has(t));
-  return meaningful.length === 0;
+  if (!meaningful.length) return true;
+  // Título que só repete o termo buscado ("Esmalte: Promoção" para a
+  // busca "esmalte") não diz qual é o produto: é genérico.
+  const qTokens = new Set(normalize(query).split(' ').filter(Boolean));
+  if (qTokens.size && meaningful.every((t) => qTokens.has(t))) return true;
+  // Título de vendedor ("Lojas Baratrix, Loja Online"): só resta um
+  // token significativo e o título menciona loja — não diz o produto.
+  if (meaningful.length === 1 && /loja/i.test(name)) return true;
+  return false;
 }
 
 
@@ -270,6 +301,37 @@ function sameProduct(a, b) {
   return union > 0 && inter / union >= 0.5;
 }
 
+// Agrupamento da busca: junta o MESMO produto entre lojas. Além da regra
+// do comparador (mesmos tokens de especificação + similaridade ≥ 0,5),
+// ignora cor e exige marca/modelo compatível: se os dois lados têm
+// tokens distintivos (fora do termo buscado) e não compartilham nenhum,
+// são produtos diferentes ("Esmalte Impala" ≠ "Esmalte Risqué") e não
+// se juntam. Se um lado não tem token distintivo, a similaridade decide.
+function groupTokens(name) {
+  return new Set(normalize(name).split(' ').filter((t) => t && !COLOR_WORDS.has(t)));
+}
+function sameSearchProduct(a, b, query = '') {
+  if (normalize(a) === normalize(b)) return true;
+  const sa = specTokens(a), sb = specTokens(b);
+  // Especificação compatível quando um conjunto está contido no outro:
+  // "Philco 11L" e "Philco 11L 127V" são o mesmo produto (a tensão é
+  // variante de voltagem, não outro modelo). Mas "128GB" e "256GB" não
+  // se contêm — continuam separados.
+  if (sa.size && sb.size) {
+    const [small, big] = sa.size <= sb.size ? [sa, sb] : [sb, sa];
+    if (![...small].every((t) => big.has(t))) return false;
+  }
+  const ta = groupTokens(a), tb = groupTokens(b);
+  let inter = 0; for (const t of ta) if (tb.has(t)) inter++;
+  const union = new Set([...ta, ...tb]).size;
+  if (!union || inter / union < 0.5) return false;
+  const qTokens = new Set(normalize(query).split(' ').filter(Boolean));
+  const distinct = (tokens) => [...tokens].filter((t) => !qTokens.has(t) && !GENERIC_WORDS.has(t));
+  const da = distinct(ta), db = distinct(tb);
+  if (da.length && db.length && !da.some((t) => db.includes(t))) return false;
+  return true;
+}
+
 // ---------- extração de preço (regex, sem LLM) ----------
 const PRICE_RE = /R\$\s?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+(?:\.\d{3})+)/g;
 // Menor preço citado no texto, com a posição onde ele aparece e todos os
@@ -317,6 +379,41 @@ function cleanName(title) {
 // Resposta: { organic: [{ title, link, snippet, ... }], ... }.
 // Serper não tem include_domains como a Tavily: as rodadas usam o termo
 // + nome da loja, e o filtro por loja é feito depois, pela URL.
+// ---------- compras (Serper Shopping API — fonte primária) ----------
+// POST https://google.serper.dev/shopping, mesma chave, body
+// { q, gl: "br", hl: "pt-br", num: 10 }. Resposta:
+// { shopping: [{ title, link, price, source, imageUrl, ... }] }.
+// O preço vem estruturado (número, ou texto "R$ ..." — os dois são
+// aceitos); imageUrl é a foto real do produto na loja. Sem chave, o
+// endpoint devolve 403 (testado em 2026-12-07), igual ao /search —
+// existe, só exige autenticação.
+function parseShoppingPrice(raw) {
+  if (typeof raw === 'number' && raw > 0) return raw;
+  if (typeof raw === 'string') {
+    const found = findPrice(raw);
+    return found ? found.value : null;
+  }
+  return null;
+}
+async function serperShopping(query, key) {
+  const res = await fetch('https://google.serper.dev/shopping', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
+    body: JSON.stringify({ q: query, gl: 'br', hl: 'pt-br', num: 10 }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`Serper Shopping HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.shopping || []).map((r) => ({
+    title: r.title || '',
+    url: r.link || r.url || '',
+    content: r.snippet || r.description || '',
+    image: r.imageUrl || r.thumbnail || r.image || null,
+    price: parseShoppingPrice(r.price ?? r.extractedPrice ?? r.priceValue),
+    source: r.source || '',
+  }));
+}
+
 async function serperSearch(query, key) {
   const res = await fetch('https://google.serper.dev/search', {
     method: 'POST',
@@ -407,21 +504,18 @@ async function liveSearch(query, key) {
   const searchRound = key
     ? (q) => serperSearch(q, key)
     : (q) => duckduckgoSearch(q);
-  // Busca intensa com ênfase nas lojas afiliadas: 12 rodadas orgânicas
-  // + 1 de imagens = 13 créditos por busca nova (com cache de 6h, ~190
-  // buscas novas/mês no plano gratuito). As rodadas site: das 4 lojas
-  // afiliadas (Amazon, Magalu, Mercado Livre, Shopee) rodam ANTES das
-  // genéricas de oferta, para as ofertas afiliadas não serem cortadas
-  // pelo teto de linhas coletadas (80). Lojas sem afiliado continuam
-  // aparecendo — só não empurram as afiliadas para fora.
+  // Busca intensa com ênfase nas lojas afiliadas: 1 shopping + 8 rodadas
+  // site: orgânicas + 1 de imagens (só se faltar foto) = até 10 créditos
+  // por busca nova (com cache de 6h, ~250 buscas novas/mês no plano
+  // gratuito). Lojas sem afiliado continuam aparecendo — só não empurram
+  // as afiliadas para fora.
   const AFFILIATE_SITES = ['amazon.com.br', 'magazineluiza.com.br', 'mercadolivre.com.br', 'shopee.com.br'];
+  // Fonte primária: 1 chamada de shopping (título, preço, loja, link e
+  // foto estruturados). Complemento: 8 rodadas site: orgânicas das lojas
+  // afiliadas. Sem chave, só as rodadas do fallback DuckDuckGo.
   const rounds = key ? [
-    `${query} preço comprar Brasil menor preço`,
     ...AFFILIATE_SITES.map((s) => `${query} site:${s} preço`),
     ...AFFILIATE_SITES.map((s) => `${query} menor preço site:${s}`),
-    `${query} oferta loja online preço reais`,
-    `${query} menor preço`,
-    `${query} oferta`,
   ] : [
     `${query} preço comprar`,
     `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`,
@@ -436,6 +530,14 @@ async function liveSearch(query, key) {
     if (!r.url) return;
     const prev = seen.get(r.url);
     if (prev) {
+      // Linha com preço estruturado (shopping) sempre ganha da linha
+      // que só tem preço no texto — e vice-versa, a estruturada fica.
+      if (r.price != null && prev.price == null) {
+        seen.set(r.url, r);
+        rows[rows.indexOf(prev)] = r;
+        return;
+      }
+      if (prev.price != null && r.price == null) return;
       const prevText = `${prev.title} ${prev.content || ''}`;
       const newText = `${r.title} ${r.content || ''}`;
       const prevFound = findPrice(prevText);
@@ -450,6 +552,12 @@ async function liveSearch(query, key) {
     }
     seen.set(r.url, r);
     rows.push(r);
+  }
+  // Shopping primeiro (fonte primária): preço e foto estruturados. Se
+  // falhar ou voltar vazio, o orgânico abaixo assume sozinho.
+  if (key) {
+    const shop = await serperShopping(query, key).catch(() => []);
+    for (const r of shop) addRow(r);
   }
   for (const q of rounds) {
     const results = await searchRound(q).catch(() => []);
@@ -470,24 +578,56 @@ async function liveSearch(query, key) {
   // Páginas de busca/categoria são SEMPRE descartadas, preço de parcela
   // também, e títulos genéricos são filtrados aqui.
   const groups = [];
+  const genericRows = []; // títulos genéricos: só entram se completarem um produto identificado
   for (const r of rows) {
-    const store = storeFromUrl(r.url);
+    const store = storeFromUrl(r.url) || storeFromSource(r.source);
     if (!store) continue;
     if (isListingPage(r.url)) continue; // listagem nunca vira oferta
     const text = `${r.title} ${r.content || ''}`;
-    const found = findPrice(text);
-    if (!found) continue;
-    if (isInstallmentPrice(text, found)) continue; // preço de parcela
-    const price = found.value;
+    // Preço estruturado do shopping tem prioridade; sem ele, extrai do texto.
+    let price = r.price || null;
+    if (price == null) {
+      const found = findPrice(text);
+      if (!found) continue;
+      if (isInstallmentPrice(text, found)) continue; // preço de parcela
+      price = found.value;
+    } else {
+      // Mesmo com preço estruturado, descarta se o texto denuncia parcela.
+      const found = findPrice(text);
+      if (found && found.value === price && isInstallmentPrice(text, found)) continue;
+    }
     const name = cleanName(r.title);
-    if (!name || name.length < 4 || isGenericTitle(name, store)) continue;
-    let g = groups.find((x) => sameProduct(x.name, name));
-    if (!g) { g = { name, offers: [] }; groups.push(g); }
-    if (r.image && !g.image) g.image = r.image;
+    if (!name || name.length < 4) continue;
+    if (isGenericTitle(name, store, query)) { genericRows.push({ name, store, price, url: r.url, image: r.image || null }); continue; }
+    let g = groups.find((x) => sameSearchProduct(x.name, name, query));
+    if (!g) { g = { name, offers: [], image: null, imageRank: 0 }; groups.push(g); }
+    setGroupImage(g, r.image, r.price ? 3 : 2);
     const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
     g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
       affiliate: ['Amazon', 'Magazine Luiza', 'Mercado Livre', 'Shopee'].includes(store),
       mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
+  }
+  // Títulos genéricos ("Esmalte: Promoção"): não viram produto sozinhos.
+  // Completam o produto identificado cujo preço mediano está mais perto
+  // (até 2x de diferença) — a oferta entra no grupo certo em vez de
+  // criar um produto fantasma de 1 loja. Sem produto identificado, o
+  // genérico é descartado (melhor sem resultado do que com um falso).
+  for (const gr of genericRows) {
+    let best = null, bestRatio = Infinity;
+    for (const g of groups) {
+      if (!g.offers.length) continue;
+      const sorted = g.offers.map((o) => o.price).sort((a, b) => a - b);
+      const median = sorted[Math.floor(sorted.length / 2)];
+      const ratio = Math.max(gr.price, median) / Math.min(gr.price, median);
+      if (ratio < bestRatio) { bestRatio = ratio; best = g; }
+    }
+    if (best && bestRatio <= 2) {
+      const buyUrl = productAffiliateLink(best.name, gr.store) || affiliateUrl(gr.url, gr.store);
+      best.offers.push({ store: gr.store, price: gr.price, url: buyUrl, sourceUrl: gr.url,
+        affiliate: ['Amazon', 'Magazine Luiza', 'Mercado Livre', 'Shopee'].includes(gr.store),
+        mlProfile: gr.store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
+      setGroupImage(best, gr.image, 2);
+    }
   }
   for (const g of groups) {
     // Uma oferta por loja: a de menor preço válido.
@@ -509,15 +649,16 @@ async function liveSearch(query, key) {
       g.offers = g.offers.filter((o) => o.affiliate || o.price >= 0.15 * median);
     }
   }
-  // Imagens: 1 consulta extra na API de imagens da Serper (só quando há
-  // chave e há produtos para ilustrar). Casa-se a primeira imagem cujo
-  // título/link bata com o produto; sem correspondência, image fica null.
-  if (key && groups.some((g) => g.offers.length > 0)) {
+  // Imagens: 1 consulta extra na API de imagens da Serper SÓ para os
+  // produtos que ficaram sem foto (shopping/orgânico já trazem a foto
+  // real da loja). Casa-se a primeira imagem cujo título/link bata com
+  // o produto; sem correspondência, image fica null.
+  if (key && groups.some((g) => g.offers.length > 0 && !g.image)) {
     const images = await serperImages(query, key).catch(() => []);
     for (const g of groups) {
       if (!g.image) {
         const hit = images.find((img) => imageMatchesProduct(img, g.name));
-        if (hit) g.image = hit.imageUrl;
+        if (hit) setGroupImage(g, hit.imageUrl, 1);
       }
     }
   }
@@ -530,7 +671,7 @@ async function liveSearch(query, key) {
       const offers = g.offers.sort((a, b) => a.price - b.price);
       const lowest = offers[0].price, highest = offers[offers.length - 1].price;
       offers.forEach((o, i) => { o.bestDeal = i === 0; });
-      return { ...g, image: g.image || null, offers, lowestPrice: lowest, highestPrice: highest,
+      return { name: g.name, image: g.image || null, offers, lowestPrice: lowest, highestPrice: highest,
         saving: Math.round((highest - lowest) * 100) / 100, offerCount: offers.length };
     })
     .sort((a, b) => b.saving - a.saving || b.offerCount - a.offerCount || a.lowestPrice - b.lowestPrice)
