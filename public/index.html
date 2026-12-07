@@ -5,25 +5,45 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Achou Barato — Compare preços e pague o menor</title>
 <style>
-  :root{--green:#0b3d2e;--gold:#c9a227;--bg:#f7f5f0;--card:#fff;--text:#1c1c1c;--muted:#6b6b6b}
-  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
-  header{background:var(--green);color:#fff;padding:28px 16px 20px;border-bottom:4px solid var(--gold)}
+  :root{--green:#0b3d2e;--green2:#0e4d3a;--gold:#c9a227;--gold-soft:#f6ead0;--bg:#f7f5f0;--card:#fff;--text:#1c1c1c;--muted:#6b6b6b;--line:#eee}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+  header{background:linear-gradient(180deg,var(--green),#082e22);color:#fff;padding:30px 16px 24px;border-bottom:4px solid var(--gold)}
   .wrap{max-width:1240px;margin:0 auto;padding:0 16px}
-  h1{font-family:Georgia,serif;margin:0;font-size:34px} header p{margin:6px 0 0;opacity:.9}
-  .search{display:flex;gap:8px;margin:20px 0;flex-wrap:wrap}
-  .search input{flex:1;min-width:220px;padding:16px;font-size:17px;border:2px solid #ddd;border-radius:12px}
-  .search button{padding:16px 24px;font-size:17px;border:0;border-radius:12px;background:var(--green);color:#fff;cursor:pointer}
+  header h1{font-family:Georgia,"Times New Roman",serif;margin:0;font-size:36px;letter-spacing:.5px}
+  header h1 span{color:var(--gold)}
+  header p{margin:8px 0 0;opacity:.92;font-size:16px}
+  h2.sec{font-family:Georgia,serif;font-size:24px;color:var(--green);margin:32px 0 4px}
+  .sec-sub{color:var(--muted);margin:0 0 16px;font-size:14px}
+  .search{display:flex;gap:8px;margin:24px 0 8px;flex-wrap:wrap}
+  .search input{flex:1;min-width:220px;padding:16px;font-size:17px;border:2px solid #ddd;border-radius:12px;background:#fff}
+  .search input:focus{outline:2px solid var(--gold);border-color:var(--gold)}
+  .search button{padding:16px 26px;font-size:17px;border:0;border-radius:12px;background:var(--green);color:#fff;cursor:pointer;font-weight:700}
+  .search button:hover{background:var(--green2)}
   .grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}
   @media(max-width:1023px){.grid{grid-template-columns:repeat(2,1fr)}}
-  @media(max-width:640px){.grid{grid-template-columns:1fr}h1{font-size:28px}}
-  .card{background:var(--card);border-radius:16px;padding:18px;box-shadow:0 2px 12px rgba(0,0,0,.08)}
-  .card h2{font-size:18px;margin:0 0 4px}
-  .lowest{font-size:26px;font-weight:800;color:var(--green)}
-  .badge{display:inline-block;background:var(--gold);color:#fff;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:8px}
-  .offer{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;border-top:1px solid #eee}
+  @media(max-width:640px){.grid{grid-template-columns:1fr}header h1{font-size:29px}}
+  .card{background:var(--card);border-radius:16px;overflow:hidden;box-shadow:0 2px 14px rgba(0,0,0,.08);display:flex;flex-direction:column}
+  .card-body{padding:16px 18px 18px;display:flex;flex-direction:column;flex:1}
+  .card h3{font-size:18px;margin:0 0 4px;line-height:1.3}
+  .thumb{height:170px;background:var(--gold-soft);display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--green);gap:2px}
+  .thumb img{width:100%;height:100%;object-fit:cover;display:block}
+  .thumb .letter{font-family:Georgia,serif;font-size:64px;font-weight:700;line-height:1}
+  .thumb .cat{font-size:13px;font-weight:700;letter-spacing:1px;text-transform:uppercase;opacity:.75}
+  .badge{display:inline-block;background:var(--gold);color:#fff;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;margin-bottom:8px;align-self:flex-start}
+  .badge.hot{background:#7a1f1f}
+  .lowest{font-size:24px;font-weight:800;color:var(--green)}
+  .meta{color:var(--muted);font-size:14px;margin:2px 0 8px}
+  .offer{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;border-top:1px solid var(--line)}
   .offer a{background:var(--green);color:#fff;text-decoration:none;padding:10px 16px;border-radius:10px;font-weight:700;white-space:nowrap}
+  .offer a:hover{background:var(--green2)}
   .price{font-weight:800}
+  .buy{margin-top:auto;display:block;text-align:center;background:var(--green);color:#fff;text-decoration:none;padding:13px 16px;border-radius:10px;font-weight:700}
+  .buy:hover{background:var(--green2)}
+  .store-tag{color:var(--muted);font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.5px}
+  .note{font-size:12px;color:var(--muted);margin-top:8px}
   #status{color:var(--muted);margin:8px 0 16px}
+  .empty{background:#fff;border:1px dashed #d8cfb8;border-radius:12px;padding:18px;color:var(--muted)}
   footer{margin:40px 0 24px;color:var(--muted);font-size:13px;text-align:center}
   .live{margin:16px 0;padding:16px;background:#fff8e1;border:1px solid #f0d98c;border-radius:12px}
   .live a{color:var(--green);font-weight:700}
@@ -31,7 +51,7 @@
 </head>
 <body>
 <header><div class="wrap">
-  <h1>Achou Barato</h1>
+  <h1>Achou <span>Barato</span></h1>
   <p>Preços lado a lado na Amazon, Magalu, Mercado Livre e Shopee — pague o menor.</p>
 </div></header>
 <main class="wrap">
@@ -42,10 +62,126 @@
   <p id="status">Digite um produto e compare o preço ao vivo nas lojas.</p>
   <div id="results" class="grid"></div>
   <div id="live"></div>
+
+  <h2 class="sec">🔥 Em alta</h2>
+  <p class="sec-sub">Só entram aqui produtos com 3 ou mais lojas comparando, ou que apareceram em 2 ou mais buscas diferentes. Nunca por desconto.</p>
+  <div id="trending" class="grid"></div>
+
+  <h2 class="sec">Sugerido para você</h2>
+  <p class="sec-sub">Ofertas com link de afiliado já cadastrado — preços de 06/12/2026, conferir na loja.</p>
+  <div id="suggested" class="grid"></div>
 </main>
 <footer>Os links de compra podem gerar comissão para o Achou Barato, sem custo extra para você. Preços buscados ao vivo nas lojas.</footer>
 <script>
 const fmt = v => v.toLocaleString('pt-BR',{style:'currency',currency:'BRL'});
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const STORE_LABEL = {shopee:'Shopee', mercadolivre:'Mercado Livre', amazon:'Amazon', magalu:'Magazine Luiza'};
+const norm = s => (s||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]+/g,' ').trim();
+
+// Categoria por palavra-chave — só para o placeholder (letra + nome da categoria).
+function categoryOf(name){
+  const n = ' ' + norm(name) + ' ';
+  if(/iphone|celular|smartphone/.test(n)) return {label:'Celular', letter:'C'};
+  if(/air fryer|fritadeira/.test(n)) return {label:'Air Fryer', letter:'A'};
+  if(/playstation|ps5|console|video game/.test(n)) return {label:'Console', letter:'P'};
+  if(/echo|alexa|smart speaker/.test(n)) return {label:'Alexa', letter:'E'};
+  if(/smart tv|\btv\b|televis/.test(n)) return {label:'TV', letter:'T'};
+  if(/sofa/.test(n)) return {label:'Sofá', letter:'S'};
+  if(/secador/.test(n)) return {label:'Beleza', letter:'B'};
+  if(/panela/.test(n)) return {label:'Cozinha', letter:'P'};
+  if(/fone|headphone/.test(n)) return {label:'Fone', letter:'F'};
+  if(/nestogeno|formula infantil/.test(n)) return {label:'Bebê', letter:'B'};
+  if(/protetor solar|skincare|skin care/.test(n)) return {label:'Beleza', letter:'B'};
+  if(/esmalte/.test(n)) return {label:'Beleza', letter:'E'};
+  if(/notebook|computador/.test(n)) return {label:'Notebook', letter:'N'};
+  return {label:'Produto', letter:(norm(name)[0] || 'P').toUpperCase()};
+}
+function thumbHTML(name, image){
+  const c = categoryOf(name);
+  if(image) return `<div class="thumb"><img src="${esc(image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentElement.innerHTML='<div class=&quot;letter&quot;>${c.letter}</div><div class=&quot;cat&quot;>${esc(c.label)}</div>'"></div>`;
+  return `<div class="thumb"><div class="letter">${c.letter}</div><div class="cat">${esc(c.label)}</div></div>`;
+}
+
+// ---------- "Em alta": 3+ lojas OU 2+ buscas distintas (nunca desconto) ----------
+const TREND_KEY = 'ab_trending_v1';
+function loadTrend(){ try { return JSON.parse(localStorage.getItem(TREND_KEY) || '{}'); } catch { return {}; } }
+function saveTrend(m){ try { localStorage.setItem(TREND_KEY, JSON.stringify(m)); } catch {} }
+function recordSearch(q, products){
+  const m = loadTrend();
+  for(const p of products){
+    const k = norm(p.name);
+    const e = m[k] || {name:p.name, image:p.image || null, lowestPrice:p.lowestPrice, stores:0, queries:[]};
+    e.lowestPrice = p.lowestPrice; e.image = e.image || p.image || null;
+    e.stores = Math.max(e.stores, p.offerCount || 0);
+    if(!e.queries.includes(q)) e.queries.push(q);
+    m[k] = e;
+  }
+  saveTrend(m);
+}
+function renderTrending(){
+  const el = document.getElementById('trending');
+  const items = Object.values(loadTrend())
+    .filter(e => e.stores >= 3 || e.queries.length >= 2)
+    .sort((a,b) => b.queries.length - a.queries.length || b.stores - a.stores);
+  if(!items.length){
+    el.innerHTML = `<div class="empty" style="grid-column:1/-1">Ainda nenhum produto em alta — os mais procurados aparecem aqui quando tiverem 3 ou mais lojas comparando ou aparecerem em 2 ou mais buscas diferentes.</div>`;
+    return;
+  }
+  el.innerHTML = items.slice(0, 6).map(e => {
+    const reason = e.stores >= 3 ? `${e.stores} lojas comparando` : `em ${e.queries.length} buscas diferentes`;
+    return `<article class="card">${thumbHTML(e.name, e.image)}<div class="card-body">
+      <span class="badge hot">EM ALTA · ${esc(reason)}</span>
+      <h3>${esc(e.name)}</h3>
+      <p class="meta">A partir de <span class="lowest">${fmt(e.lowestPrice)}</span></p>
+      <a class="buy" href="#" onclick="document.getElementById('q').value=${JSON.stringify(e.name)};document.getElementById('f').requestSubmit();return false;">Comparar preços</a>
+    </div></article>`;
+  }).join('');
+}
+
+// ---------- "Sugerido para você": 38 links de afiliado, preços já cadastrados ----------
+const PICKS = [
+  {store:'mercadolivre', match:'iphone 15'},
+  {store:'amazon', match:'iphone 15 128'},
+  {store:'magalu', match:'iphone 15'},
+  {store:'shopee', match:'iphone 13 128gb'},
+  {store:'mercadolivre', match:'air fryer 4l mondial'},
+  {store:'amazon', match:'air fryer 3l'},
+  {store:'magalu', match:'air fryer ultra'},
+  {store:'mercadolivre', match:'playstation 5 slim'},
+  {store:'amazon', match:'echo dot'},
+  {store:'magalu', match:'smart tv samsung'},
+  {store:'magalu', match:'secador de cabelo taiff'},
+  {store:'mercadolivre', match:'protetor solar'},
+];
+function cleanTitle(name){ return name.split(' — R$')[0].split(' - R$')[0].replace(/\s+R\$\s.*$/,'').trim(); }
+function priceText(name){
+  const m = name.match(/R\$\s*[\d.,]+/);
+  return m ? m[0].replace(/,$/, '').replace(/\.$/, '') : null;
+}
+async function loadSuggested(){
+  const el = document.getElementById('suggested');
+  try {
+    const links = await (await fetch('/api/affiliate-links')).json();
+    const cards = [];
+    for(const pick of PICKS){
+      const hit = links.find(l => l.store === pick.store && norm(l.name).includes(norm(pick.match)));
+      if(!hit) continue;
+      const price = priceText(hit.name);
+      cards.push(`<article class="card">${thumbHTML(cleanTitle(hit.name), null)}<div class="card-body">
+        <span class="store-tag">${esc(STORE_LABEL[hit.store] || hit.store)}</span>
+        <h3>${esc(cleanTitle(hit.name))}</h3>
+        ${price ? `<p class="meta">A partir de <span class="lowest">${esc(price)}</span></p><p class="note">Preço de 06/12/2026 — conferir na loja.</p>` : `<p class="note">Preço na página da loja.</p>`}
+        <a class="buy" target="_blank" rel="noopener sponsored" href="${esc(hit.url)}">Comprar</a>
+      </div></article>`);
+      if(cards.length >= 8) break;
+    }
+    el.innerHTML = cards.join('') || `<div class="empty" style="grid-column:1/-1">Nenhuma sugestão disponível no momento.</div>`;
+  } catch {
+    el.innerHTML = `<div class="empty" style="grid-column:1/-1">Não consegui carregar as sugestões agora.</div>`;
+  }
+}
+
+// ---------- busca ao vivo ----------
 const stores = {Amazon:'https://www.amazon.com.br/s?k=', 'Magazine Luiza':'https://www.magazinevoce.com.br/achadosdogab89/busca/', 'Mercado Livre':'https://lista.mercadolivre.com.br/', 'Shopee':'https://shopee.com.br/search?keyword='};
 document.getElementById('f').addEventListener('submit', async e => {
   e.preventDefault();
@@ -62,19 +198,26 @@ document.getElementById('f').addEventListener('submit', async e => {
       live.innerHTML = '<div class="live">'+Object.entries(stores).map(([s,u])=>`<p>🔎 <a target="_blank" rel="noopener" href="${u}${encodeURIComponent(q)}">${s} — buscar "${q}"</a></p>`).join('')+'</div>';
       return;
     }
+    recordSearch(norm(q), data.products);
+    renderTrending();
     st.textContent = data.products.length+' produto(s) com preço comparado'+(data.cached?' (do cache recente)':' (ao vivo)')+':';
     res.innerHTML = data.products.map(p=>`
-      <article class="card">
+      <article class="card">${thumbHTML(p.name, p.image)}
+        <div class="card-body">
         <span class="badge">MENOR PREÇO ${fmt(p.lowestPrice)}</span>
-        <h2>${p.name}</h2>
-        <p>${p.offerCount} loja(s) · economize até ${fmt(p.saving)}</p>
-        ${p.offers.map(o=>`<div class="offer"><span>${o.store}<br><span class="price">${fmt(o.price)}</span></span><a target="_blank" rel="noopener sponsored" href="${o.url}">Comprar</a></div>`).join('')}
+        <h3>${esc(p.name)}</h3>
+        <p class="meta">${p.offerCount} loja(s) · economize até ${fmt(p.saving)}</p>
+        ${p.offers.map(o=>`<div class="offer"><span>${esc(o.store)}<br><span class="price">${fmt(o.price)}</span></span><a target="_blank" rel="noopener sponsored" href="${esc(o.url)}">Comprar</a></div>`).join('')}
+        </div>
       </article>`).join('');
+    document.getElementById('results').scrollIntoView({behavior:'smooth', block:'start'});
   } catch(err){
     st.textContent = 'Não consegui buscar agora: '+err.message;
     live.innerHTML = '<div class="live">'+Object.entries(stores).map(([s,u])=>`<p>🔎 <a target="_blank" rel="noopener" href="${u}${encodeURIComponent(q)}">${s} — buscar "${q}"</a></p>`).join('')+'</div>';
   }
 });
+renderTrending();
+loadSuggested();
 </script>
 </body>
 </html>
