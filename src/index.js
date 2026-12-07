@@ -30,8 +30,11 @@
 //   - A API pública do Mercado Livre (api.mercadolibre.com) devolve 403
 //     sem token de app autenticado — testado em 2026-12-06. Ofertas do ML
 //     chegam via Serper (trechos de busca com preço), não pela API oficial.
-//   - Sem SERPER_API_KEY, /api/search responde 503 explicando o que falta;
-//     o frontend então mostra os links de afiliado por produto do catálogo.
+//   - Sem SERPER_API_KEY, o Worker usa o fallback sem chave (DuckDuckGo
+//     HTML): /api/search continua funcionando, com o campo `provider`
+//     informando qual provedor respondeu ("serper" ou "duckduckgo").
+//     Se a Serper estiver configurada ela é usada primeiro; o DuckDuckGo
+//     só entra sem chave ou se a Serper falhar.
 //   - Cache em memória é por isolate: cada datacenter/isolate novo começa
 //     vazio e a primeira busca do termo gasta créditos de novo. Com KV
 //     (opcional) o cache passa a ser compartilhado.
@@ -229,6 +232,7 @@ async function serperSearch(query, key) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
     body: JSON.stringify({ q: query, gl: 'br', hl: 'pt-br', num: 10 }),
+    signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`Serper HTTP ${res.status}`);
   const data = await res.json();
@@ -239,20 +243,86 @@ async function serperSearch(query, key) {
   }));
 }
 
+// ---------- busca sem chave (fallback DuckDuckGo HTML) ----------
+// GET https://html.duckduckgo.com/html/?q=<termo> — sem chave, sem conta.
+// Devolve HTML com os resultados em <a class="result__a" href="..."> e
+// <a class="result__snippet">. Os links passam por um redirecionador
+// (//duckduckgo.com/l/?uddg=<url codificada>), resolvido aqui.
+const DDG_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+function decodeEntities(s) {
+  return (s || '')
+    .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'")
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');
+}
+function stripTags(s) {
+  return decodeEntities((s || '').replace(/<[^>]*>/g, '')).replace(/\s+/g, ' ').trim();
+}
+function unwrapDdgUrl(href) {
+  try {
+    if (href.startsWith('//')) href = 'https:' + href;
+    const u = new URL(href);
+    if (u.hostname === 'duckduckgo.com' && u.pathname === '/l/') {
+      const target = u.searchParams.get('uddg');
+      if (target) return decodeURIComponent(target);
+    }
+    return href;
+  } catch { return href; }
+}
+async function duckduckgoSearch(query) {
+  const res = await fetch(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, {
+    headers: { 'User-Agent': DDG_UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'pt-BR,pt;q=0.9' },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`DuckDuckGo HTTP ${res.status}`);
+  const html = await res.text();
+  const rows = [];
+  // Cada resultado: <a rel="nofollow" class="result__a" href="URL">TÍTULO</a>
+  // seguido de <a class="result__snippet" ...>SNIPPET</a>.
+  const re = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>(?:[\s\S]*?)<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/g;
+  let m;
+  while ((m = re.exec(html)) && rows.length < 10) {
+    const url = unwrapDdgUrl(decodeEntities(m[1]));
+    const title = stripTags(m[2]);
+    const content = stripTags(m[3]);
+    if (url.startsWith('http') && title) rows.push({ title, url, content });
+  }
+  return rows;
+}
+
 async function liveSearch(query, key) {
-  const rounds = [
+  // Provedor: Serper quando há chave; DuckDuckGo HTML quando não há.
+  const searchRound = key
+    ? (q) => serperSearch(q, key)
+    : (q) => duckduckgoSearch(q);
+  const rounds = key ? [
     `${query} preço comprar Brasil menor preço`,
     `${query} oferta loja online preço reais`,
     `${query} Amazon Magazine Luiza Mercado Livre Shopee preço comprar`,
     `${query} site:magazineluiza.com.br OR site:mercadolivre.com.br ${query} preço`,
+  ] : [
+    `${query} preço comprar`,
+    `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`,
+    `${query} R$ comprar site:amazon.com.br OR site:magazineluiza.com.br OR site:mercadolivre.com.br OR site:shopee.com.br`,
   ];
   const seen = new Set(); const rows = [];
   for (const q of rounds) {
-    const results = await serperSearch(q, key).catch(() => []);
+    const results = await searchRound(q).catch(() => []);
     for (const r of results) {
       if (r.url && !seen.has(r.url)) { seen.add(r.url); rows.push(r); }
     }
     if (rows.length >= 25) break; // já tem material suficiente
+  }
+  // Se a Serper falhou e não trouxe nada, tenta o fallback sem chave.
+  let usedFallback = false;
+  if (key && rows.length === 0) {
+    usedFallback = true;
+    for (const q of [`${query} preço comprar`, `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`]) {
+      const results = await duckduckgoSearch(q).catch(() => []);
+      for (const r of results) {
+        if (r.url && !seen.has(r.url)) { seen.add(r.url); rows.push(r); }
+      }
+      if (rows.length >= 25) break;
+    }
   }
   // Extrai ofertas: só entra o que tem preço explícito no título/conteúdo.
   const groups = [];
@@ -274,7 +344,7 @@ async function liveSearch(query, key) {
       if (price < prev.price) prev.price = price;
     }
   }
-  return groups
+  const products = groups
     .filter((g) => g.offers.length > 0)
     .map((g) => {
       const offers = g.offers.sort((a, b) => a.price - b.price);
@@ -284,6 +354,10 @@ async function liveSearch(query, key) {
     })
     .sort((a, b) => b.saving - a.saving || b.offerCount - a.offerCount || a.lowestPrice - b.lowestPrice)
     .slice(0, 10);
+  // provider: "serper" quando a chave foi usada; "duckduckgo" quando o
+  // fallback sem chave respondeu (sem chave, ou após falha da Serper).
+  const provider = (!key || usedFallback) ? 'duckduckgo' : 'serper';
+  return { products, provider };
 }
 
 // ---------- respostas ----------
@@ -300,23 +374,20 @@ export default {
     const url = new URL(request.url);
 
     if (url.pathname === '/api/health') {
-      return json({ ok: true, runtime: 'cloudflare-worker', serperConfigured: Boolean(env.SERPER_API_KEY), affiliateLinks: affiliateLinks.length });
+      return json({ ok: true, runtime: 'cloudflare-worker', serperConfigured: Boolean(env.SERPER_API_KEY), fallback: 'duckduckgo-html', affiliateLinks: affiliateLinks.length });
     }
 
     if (url.pathname === '/api/search') {
       const q = (url.searchParams.get('q') || '').trim();
       if (!q) return json({ error: 'Informe q=' }, 400);
-      if (!env.SERPER_API_KEY) {
-        return json({ error: 'Busca ao vivo indisponível: falta a chave SERPER_API_KEY no servidor.', products: [] }, 503);
-      }
       const key = q.toLowerCase();
       const hit = await cacheGet(env, key);
-      if (hit) return json({ query: q, cached: true, products: hit.products });
+      if (hit) return json({ query: q, cached: true, provider: hit.provider || 'serper', products: hit.products });
       try {
-        const products = await liveSearch(q, env.SERPER_API_KEY);
+        const { products, provider } = await liveSearch(q, env.SERPER_API_KEY);
         // Grava o cache sem bloquear a resposta.
-        ctx.waitUntil(cachePut(env, key, { at: Date.now(), products }));
-        return json({ query: q, cached: false, products });
+        ctx.waitUntil(cachePut(env, key, { at: Date.now(), provider, products }));
+        return json({ query: q, cached: false, provider, products });
       } catch (e) {
         return json({ error: `Falha na busca ao vivo: ${e.message}`, products: [] }, 502);
       }
