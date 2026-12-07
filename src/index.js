@@ -7,11 +7,16 @@
 //
 // Como a busca funciona (igual ao comparador do Muse, sem as ferramentas
 // internas dele):
-//   1. Serper Search API (https://google.serper.dev/search) — 4 consultas
-//      orgânicas por busca: genérica + oferta + lojas nomeadas + rodada site:.
+//   1. Serper Search API (https://google.serper.dev/search) — 8 consultas
+//      orgânicas por busca (busca intensa): genérica + oferta + "menor
+//      preço" + "oferta" + uma rodada site: por loja (amazon.com.br,
+//      magazineluiza.com.br, mercadolivre.com.br, shopee.com.br). As
+//      rodadas antigas "lojas nomeadas" e "site: combinado" foram
+//      substituídas pelas 4 rodadas site: por loja para caber no teto.
 //      Chave em SERPER_API_KEY (secret do Worker — nunca no código nem no
 //      repositório; plano gratuito: 2.500 créditos, sem cartão;
-//      1 crédito por consulta; com cache de 6h, ~500 buscas novas/mês).
+//      1 crédito por consulta; com cache de 6h, ~280 buscas novas/mês
+//      (8 orgânicas + 1 de imagens = 9 créditos por busca nova).
 //   1b. Serper Images API (https://google.serper.dev/images) — 1 consulta
 //      extra por busca com a mesma chave: a busca orgânica da Serper NÃO
 //      devolve imagem, então as fotos vêm daqui. Só é usada a primeira
@@ -20,11 +25,13 @@
 //   2. Extração de preço por regex (R$ ...) a partir de título/conteúdo dos
 //      resultados — nunca inventa preço: só entra oferta com preço explícito.
 //      Filtros de qualidade: páginas de busca/categoria (ex.: /busca/,
-//      /categoria/, /s?k=) são descartadas, exceto quando são a única oferta
-//      da loja naquele produto e o título parece título de produto; títulos
-//      genéricos ("Loja Oficial", só o nome da loja) são descartados; dentro
-//      de um produto, ofertas abaixo de 15% da mediana dos preços do grupo
-//      (parcela ou erro de extração) são descartadas.
+//      /categoria/, /s?k=, lista.mercadolivre.com.br) são SEMPRE descartadas
+//      — se a loja só tiver listagem, ela fica de fora daquele produto;
+//      preço de parcela é descartado (marcador "12x"/"parcela"/"por mês"
+//      perto do preço, antes dele); títulos genéricos ("Loja Oficial", só o
+//      nome da loja) são descartados; dentro de um produto, ofertas abaixo
+//      de 15% da mediana dos preços do grupo (parcela ou erro de extração)
+//      são descartadas.
 //   3. Agrupamento por produto (mesmo modelo/variante) e menor preço em destaque.
 //   4. Reescrita de afiliado em TODOS os botões de compra (regra do Gabriel):
 //        Amazon  -> tag=achadosgab89-20
@@ -160,8 +167,9 @@ function storeFromUrl(url) {
 // ---------- filtros de qualidade da busca ----------
 // Página de busca/categoria (não é página de produto): /busca/, /search,
 // /pesquisa/, /categoria/, /category/, /departamento/, /s?k= (Amazon),
-// ?k=, lista.mercadolivre.com.br. A listagem só é aproveitada quando é a
-// única oferta da loja naquele produto E o título parece título de produto.
+// ?k=, lista.mercadolivre.com.br. Listagem é SEMPRE descartada — sem
+// exceção de "única oferta da loja": se a loja só tiver listagem, ela
+// fica de fora daquele produto.
 function isListingPage(url) {
   try {
     const u = new URL(url);
@@ -184,18 +192,6 @@ function isGenericTitle(name, store) {
   return meaningful.length === 0;
 }
 
-// Título de produto (para aceitar uma página de listagem como única oferta
-// da loja): depois de tirar o nome da loja e as palavras genéricas, precisa
-// sobrar substância — 3 ou mais palavras, ou 2 palavras com especificação
-// (número/modelo). "Amazon.com.br: air fryer" não passa (só restam 2
-// palavras sem número); "Fritadeira Air Fryer em Oferta" passa.
-function looksLikeProductTitle(name, store) {
-  const storeTokens = new Set(normalize(store).split(' ').filter(Boolean));
-  const drop = new Set([...GENERIC_WORDS, ...storeTokens, 'com', 'br', 'www']);
-  const rest = normalize(name).split(' ').filter((t) => t && !drop.has(t));
-  if (rest.length >= 3) return true;
-  return rest.length === 2 && /\d/.test(rest.join(' '));
-}
 
 // A imagem da API de imagens bate com o produto quando o título/link dela
 // compartilha os tokens do produto (com os tokens de especificação, ex.:
@@ -270,11 +266,39 @@ function sameProduct(a, b) {
 
 // ---------- extração de preço (regex, sem LLM) ----------
 const PRICE_RE = /R\$\s?(\d{1,3}(?:\.\d{3})*,\d{2}|\d+,\d{2}|\d+(?:\.\d{3})+)/g;
-function parsePrice(text) {
+// Menor preço citado no texto, com a posição onde ele aparece e todos os
+// preços citados (a posição é usada para detectar preço de parcela).
+function findPrice(text) {
   const m = [...(text || '').matchAll(PRICE_RE)];
   if (!m.length) return null;
-  const prices = m.map((x) => parseFloat(x[1].replace(/\./g, '').replace(',', '.'))).filter((v) => v > 0);
-  return prices.length ? Math.min(...prices) : null; // menor preço citado
+  const values = m.map((x) => parseFloat(x[1].replace(/\./g, '').replace(',', '.'))).filter((v) => v > 0);
+  if (!values.length) return null;
+  let best = null;
+  for (const x of m) {
+    const v = parseFloat(x[1].replace(/\./g, '').replace(',', '.'));
+    if (v > 0 && (!best || v < best.value)) best = { value: v, index: x.index, length: x[0].length };
+  }
+  return { ...best, values };
+}
+
+// Preço de parcela: o valor citado é a parcela, não o preço cheio —
+// "12x de R$ 388,80", "parcela de R$ 388,80", "R$ 388,80 por mês".
+// O marcador ANTES do preço (até 60 caracteres) denuncia a parcela;
+// "por mês"/"mensal" perto do preço (antes ou depois) também. Já
+// "R$ 3.799,00 em até 10x" é preço cheio pago em parcelas: o marcador vem
+// DEPOIS do preço, com "em" — esse é mantido, exceto quando o texto traz
+// outro preço bem maior (o total à vista), caso em que o valor pequeno é
+// a parcela ("R$ 388,80 em 12x ou R$ 4.665,60 à vista"). Nunca multiplica
+// nem inventa preço: a oferta de parcela é só descartada.
+function isInstallmentPrice(text, found) {
+  const { value, index, length, values } = found;
+  const before = text.slice(Math.max(0, index - 60), index);
+  const after = text.slice(index + length, index + length + 80);
+  if (/por\s+m[eê]s|mensal|\/m[eê]s/i.test(before) || /por\s+m[eê]s|mensal|\/m[eê]s/i.test(after)) return true;
+  if (/(?:\b\d{1,2}\s*x\b|parcela(?:s)?)\s*(?:de\s+)?\s*$/.test(before)) return true;
+  if (/a\s+partir\s+de\s*$/.test(before)) return true;
+  if (/^\s*em\s+(?:at[eé]\s+)?\d{1,2}\s*x\b/i.test(after) && values.some((v) => v > value * 1.5)) return true;
+  return false;
 }
 function cleanName(title) {
   return title.replace(/\s*[-|–]\s*(Amazon|Magazine Luiza|Mercado Livre|Shopee|Casas Bahia|KaBuM!).*$/i, '')
@@ -377,23 +401,50 @@ async function liveSearch(query, key) {
   const searchRound = key
     ? (q) => serperSearch(q, key)
     : (q) => duckduckgoSearch(q);
+  // Busca intensa: 8 rodadas orgânicas + 1 de imagens = 9 créditos por
+  // busca nova (com cache de 6h, ~280 buscas novas/mês no plano gratuito).
   const rounds = key ? [
     `${query} preço comprar Brasil menor preço`,
     `${query} oferta loja online preço reais`,
-    `${query} Amazon Magazine Luiza Mercado Livre Shopee preço comprar`,
-    `${query} site:magazineluiza.com.br OR site:mercadolivre.com.br ${query} preço`,
+    `${query} menor preço`,
+    `${query} oferta`,
+    `${query} site:amazon.com.br preço`,
+    `${query} site:magazineluiza.com.br preço`,
+    `${query} site:mercadolivre.com.br preço`,
+    `${query} site:shopee.com.br preço`,
   ] : [
     `${query} preço comprar`,
     `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`,
     `${query} R$ comprar site:amazon.com.br OR site:magazineluiza.com.br OR site:mercadolivre.com.br OR site:shopee.com.br`,
   ];
-  const seen = new Set(); const rows = [];
+  const seen = new Map(); const rows = [];
+  // Mesma URL em rodadas diferentes pode vir com trechos diferentes: a
+  // rodada genérica mostra "12x de R$ 388,80" e a rodada site: mostra o
+  // preço cheio. Na duplicata, fica o trecho sem preço de parcela (ou com
+  // preço, se o anterior não tinha) — o outro é descartado.
+  function addRow(r) {
+    if (!r.url) return;
+    const prev = seen.get(r.url);
+    if (prev) {
+      const prevText = `${prev.title} ${prev.content || ''}`;
+      const newText = `${r.title} ${r.content || ''}`;
+      const prevFound = findPrice(prevText);
+      const newFound = findPrice(newText);
+      const prevBad = prevFound ? isInstallmentPrice(prevText, prevFound) : true;
+      const newBad = newFound ? isInstallmentPrice(newText, newFound) : true;
+      if (prevBad && !newBad) {
+        seen.set(r.url, r);
+        rows[rows.indexOf(prev)] = r;
+      }
+      return;
+    }
+    seen.set(r.url, r);
+    rows.push(r);
+  }
   for (const q of rounds) {
     const results = await searchRound(q).catch(() => []);
-    for (const r of results) {
-      if (r.url && !seen.has(r.url)) { seen.add(r.url); rows.push(r); }
-    }
-    if (rows.length >= 25) break; // já tem material suficiente
+    for (const r of results) addRow(r);
+    if (rows.length >= 40) break; // já tem material suficiente
   }
   // Se a Serper falhou e não trouxe nada, tenta o fallback sem chave.
   let usedFallback = false;
@@ -401,20 +452,23 @@ async function liveSearch(query, key) {
     usedFallback = true;
     for (const q of [`${query} preço comprar`, `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`]) {
       const results = await duckduckgoSearch(q).catch(() => []);
-      for (const r of results) {
-        if (r.url && !seen.has(r.url)) { seen.add(r.url); rows.push(r); }
-      }
-      if (rows.length >= 25) break;
+      for (const r of results) addRow(r);
+      if (rows.length >= 40) break;
     }
   }
   // Extrai ofertas: só entra o que tem preço explícito no título/conteúdo.
-  // Páginas de busca/categoria e títulos genéricos são filtrados aqui.
+  // Páginas de busca/categoria são SEMPRE descartadas, preço de parcela
+  // também, e títulos genéricos são filtrados aqui.
   const groups = [];
   for (const r of rows) {
     const store = storeFromUrl(r.url);
     if (!store) continue;
-    const price = parsePrice(`${r.title} ${r.content || ''}`);
-    if (!price) continue;
+    if (isListingPage(r.url)) continue; // listagem nunca vira oferta
+    const text = `${r.title} ${r.content || ''}`;
+    const found = findPrice(text);
+    if (!found) continue;
+    if (isInstallmentPrice(text, found)) continue; // preço de parcela
+    const price = found.value;
     const name = cleanName(r.title);
     if (!name || name.length < 4 || isGenericTitle(name, store)) continue;
     let g = groups.find((x) => sameProduct(x.name, name));
@@ -422,28 +476,16 @@ async function liveSearch(query, key) {
     if (r.image && !g.image) g.image = r.image;
     const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
     g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
-      mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null,
-      listing: isListingPage(r.url), title: name });
+      mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
   }
-  // Por loja e produto: página de produto vale mais que página de
-  // busca/categoria. A listagem só fica quando é a única oferta da loja
-  // naquele produto e o título parece título de produto.
   for (const g of groups) {
+    // Uma oferta por loja: a de menor preço válido.
     const byStore = new Map();
     for (const o of g.offers) {
-      const list = byStore.get(o.store) || [];
-      list.push(o);
-      byStore.set(o.store, list);
+      const cur = byStore.get(o.store);
+      if (!cur || o.price < cur.price) byStore.set(o.store, o);
     }
-    const kept = [];
-    for (const [store, list] of byStore) {
-      const productPages = list.filter((o) => !o.listing);
-      const pool = productPages.length ? productPages : list.filter((o) => looksLikeProductTitle(o.title, store));
-      if (!pool.length) continue;
-      pool.sort((a, b) => a.price - b.price);
-      kept.push(pool[0]);
-    }
-    g.offers = kept;
+    g.offers = [...byStore.values()];
     // Preço absurdo (parcela ou erro de extração): dentro do grupo,
     // descarta a oferta abaixo de 15% da mediana dos preços do grupo.
     if (g.offers.length >= 2) {
@@ -452,8 +494,6 @@ async function liveSearch(query, key) {
       const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
       g.offers = g.offers.filter((o) => o.price >= 0.15 * median);
     }
-    // Remove os campos internos antes de devolver.
-    for (const o of g.offers) { delete o.listing; delete o.title; }
   }
   // Imagens: 1 consulta extra na API de imagens da Serper (só quando há
   // chave e há produtos para ilustrar). Casa-se a primeira imagem cujo
@@ -467,11 +507,15 @@ async function liveSearch(query, key) {
       }
     }
   }
+  // Melhor opção do momento: produtos ordenados por economia real (maior
+  // saving primeiro) e, em cada produto, a menor oferta válida marcada
+  // com bestDeal: true (o frontend pode destacar o botão dela).
   const products = groups
     .filter((g) => g.offers.length > 0)
     .map((g) => {
       const offers = g.offers.sort((a, b) => a.price - b.price);
       const lowest = offers[0].price, highest = offers[offers.length - 1].price;
+      offers.forEach((o, i) => { o.bestDeal = i === 0; });
       return { ...g, image: g.image || null, offers, lowestPrice: lowest, highestPrice: highest,
         saving: Math.round((highest - lowest) * 100) / 100, offerCount: offers.length };
     })
