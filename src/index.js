@@ -7,16 +7,21 @@
 //
 // Como a busca funciona (igual ao comparador do Muse, sem as ferramentas
 // internas dele):
-//   1. Serper Search API (https://google.serper.dev/search) — 8 consultas
-//      orgânicas por busca (busca intensa): genérica + oferta + "menor
-//      preço" + "oferta" + uma rodada site: por loja (amazon.com.br,
-//      magazineluiza.com.br, mercadolivre.com.br, shopee.com.br). As
-//      rodadas antigas "lojas nomeadas" e "site: combinado" foram
-//      substituídas pelas 4 rodadas site: por loja para caber no teto.
-//      Chave em SERPER_API_KEY (secret do Worker — nunca no código nem no
-//      repositório; plano gratuito: 2.500 créditos, sem cartão;
-//      1 crédito por consulta; com cache de 6h, ~280 buscas novas/mês
-//      (8 orgânicas + 1 de imagens = 9 créditos por busca nova).
+//   1. Serper Search API (https://google.serper.dev/search) — 12 consultas
+//      orgânicas por busca (busca intensa, com ênfase nas lojas afiliadas):
+//      genérica + oferta + "menor preço" + "oferta" + DUAS rodadas site:
+//      por loja afiliada (amazon.com.br, magazineluiza.com.br,
+//      mercadolivre.com.br, shopee.com.br) — uma com "preço" e outra com
+//      "menor preço". As rodadas das lojas afiliadas rodam ANTES das
+//      genéricas de oferta, para as ofertas afiliadas não serem "empurradas"
+//      para fora pelo teto de linhas coletadas. Lojas sem afiliado
+//      (Americanas, Casas Bahia etc.) NÃO são tiradas: continuam aparecendo
+//      na comparação, mas nenhuma oferta afiliada é descartada por
+//      deduplicação ou pelo filtro de preço absurdo em favor de uma
+//      não-afiliada. Chave em SERPER_API_KEY (secret do Worker — nunca no
+//      código nem no repositório; plano gratuito: 2.500 créditos, sem cartão;
+//      1 crédito por consulta; com cache de 6h, ~190 buscas novas/mês
+//      (12 orgânicas + 1 de imagens = 13 créditos por busca nova).
 //   1b. Serper Images API (https://google.serper.dev/images) — 1 consulta
 //      extra por busca com a mesma chave: a busca orgânica da Serper NÃO
 //      devolve imagem, então as fotos vêm daqui. Só é usada a primeira
@@ -29,9 +34,10 @@
 //      — se a loja só tiver listagem, ela fica de fora daquele produto;
 //      preço de parcela é descartado (marcador "12x"/"parcela"/"por mês"
 //      perto do preço, antes dele); títulos genéricos ("Loja Oficial", só o
-//      nome da loja) são descartados; dentro de um produto, ofertas abaixo
-//      de 15% da mediana dos preços do grupo (parcela ou erro de extração)
-//      são descartadas.
+//      nome da loja) são descartados; dentro de um produto, ofertas de lojas
+//      SEM afiliado abaixo de 15% da mediana dos preços do grupo (parcela
+//      ou erro de extração) são descartadas — oferta afiliada nunca é
+//      descartada por esse filtro.
 //   3. Agrupamento por produto (mesmo modelo/variante) e menor preço em destaque.
 //   4. Reescrita de afiliado em TODOS os botões de compra (regra do Gabriel):
 //        Amazon  -> tag=achadosgab89-20
@@ -401,17 +407,21 @@ async function liveSearch(query, key) {
   const searchRound = key
     ? (q) => serperSearch(q, key)
     : (q) => duckduckgoSearch(q);
-  // Busca intensa: 8 rodadas orgânicas + 1 de imagens = 9 créditos por
-  // busca nova (com cache de 6h, ~280 buscas novas/mês no plano gratuito).
+  // Busca intensa com ênfase nas lojas afiliadas: 12 rodadas orgânicas
+  // + 1 de imagens = 13 créditos por busca nova (com cache de 6h, ~190
+  // buscas novas/mês no plano gratuito). As rodadas site: das 4 lojas
+  // afiliadas (Amazon, Magalu, Mercado Livre, Shopee) rodam ANTES das
+  // genéricas de oferta, para as ofertas afiliadas não serem cortadas
+  // pelo teto de linhas coletadas (80). Lojas sem afiliado continuam
+  // aparecendo — só não empurram as afiliadas para fora.
+  const AFFILIATE_SITES = ['amazon.com.br', 'magazineluiza.com.br', 'mercadolivre.com.br', 'shopee.com.br'];
   const rounds = key ? [
     `${query} preço comprar Brasil menor preço`,
+    ...AFFILIATE_SITES.map((s) => `${query} site:${s} preço`),
+    ...AFFILIATE_SITES.map((s) => `${query} menor preço site:${s}`),
     `${query} oferta loja online preço reais`,
     `${query} menor preço`,
     `${query} oferta`,
-    `${query} site:amazon.com.br preço`,
-    `${query} site:magazineluiza.com.br preço`,
-    `${query} site:mercadolivre.com.br preço`,
-    `${query} site:shopee.com.br preço`,
   ] : [
     `${query} preço comprar`,
     `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`,
@@ -444,7 +454,7 @@ async function liveSearch(query, key) {
   for (const q of rounds) {
     const results = await searchRound(q).catch(() => []);
     for (const r of results) addRow(r);
-    if (rows.length >= 40) break; // já tem material suficiente
+    if (rows.length >= 80) break; // já tem material suficiente
   }
   // Se a Serper falhou e não trouxe nada, tenta o fallback sem chave.
   let usedFallback = false;
@@ -453,7 +463,7 @@ async function liveSearch(query, key) {
     for (const q of [`${query} preço comprar`, `${query} oferta Amazon Magazine Luiza Mercado Livre Shopee preço`]) {
       const results = await duckduckgoSearch(q).catch(() => []);
       for (const r of results) addRow(r);
-      if (rows.length >= 40) break;
+      if (rows.length >= 80) break;
     }
   }
   // Extrai ofertas: só entra o que tem preço explícito no título/conteúdo.
@@ -476,6 +486,7 @@ async function liveSearch(query, key) {
     if (r.image && !g.image) g.image = r.image;
     const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
     g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
+      affiliate: ['Amazon', 'Magazine Luiza', 'Mercado Livre', 'Shopee'].includes(store),
       mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
   }
   for (const g of groups) {
@@ -488,11 +499,14 @@ async function liveSearch(query, key) {
     g.offers = [...byStore.values()];
     // Preço absurdo (parcela ou erro de extração): dentro do grupo,
     // descarta a oferta abaixo de 15% da mediana dos preços do grupo.
+    // Oferta de loja AFILIADA nunca é descartada aqui: ela já passou
+    // pelos filtros de parcela e de listagem, e não pode sumir em favor
+    // de uma loja sem afiliado.
     if (g.offers.length >= 2) {
       const sorted = g.offers.map((o) => o.price).sort((a, b) => a - b);
       const mid = Math.floor(sorted.length / 2);
       const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
-      g.offers = g.offers.filter((o) => o.price >= 0.15 * median);
+      g.offers = g.offers.filter((o) => o.affiliate || o.price >= 0.15 * median);
     }
   }
   // Imagens: 1 consulta extra na API de imagens da Serper (só quando há
