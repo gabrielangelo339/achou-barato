@@ -7,13 +7,24 @@
 //
 // Como a busca funciona (igual ao comparador do Muse, sem as ferramentas
 // internas dele):
-//   1. Serper Search API (https://google.serper.dev/search) — 4 consultas por
-//      busca: genérica + oferta + lojas nomeadas + rodada site:.
+//   1. Serper Search API (https://google.serper.dev/search) — 4 consultas
+//      orgânicas por busca: genérica + oferta + lojas nomeadas + rodada site:.
 //      Chave em SERPER_API_KEY (secret do Worker — nunca no código nem no
 //      repositório; plano gratuito: 2.500 créditos, sem cartão;
-//      1 crédito por consulta; com cache de 6h, ~625 buscas novas/mês).
+//      1 crédito por consulta; com cache de 6h, ~500 buscas novas/mês).
+//   1b. Serper Images API (https://google.serper.dev/images) — 1 consulta
+//      extra por busca com a mesma chave: a busca orgânica da Serper NÃO
+//      devolve imagem, então as fotos vêm daqui. Só é usada a primeira
+//      imagem cujo título/link bata com o produto; sem correspondência,
+//      image fica null e o frontend mostra o placeholder da categoria.
 //   2. Extração de preço por regex (R$ ...) a partir de título/conteúdo dos
 //      resultados — nunca inventa preço: só entra oferta com preço explícito.
+//      Filtros de qualidade: páginas de busca/categoria (ex.: /busca/,
+//      /categoria/, /s?k=) são descartadas, exceto quando são a única oferta
+//      da loja naquele produto e o título parece título de produto; títulos
+//      genéricos ("Loja Oficial", só o nome da loja) são descartados; dentro
+//      de um produto, ofertas abaixo de 15% da mediana dos preços do grupo
+//      (parcela ou erro de extração) são descartadas.
 //   3. Agrupamento por produto (mesmo modelo/variante) e menor preço em destaque.
 //   4. Reescrita de afiliado em TODOS os botões de compra (regra do Gabriel):
 //        Amazon  -> tag=achadosgab89-20
@@ -146,15 +157,59 @@ function storeFromUrl(url) {
     return RETAILERS.find((r) => host === r.host || host.endsWith('.' + r.host))?.store || null;
   } catch { return null; }
 }
-function isProductPage(url) {
-  // Página de busca/categoria de loja não é página de produto.
+// ---------- filtros de qualidade da busca ----------
+// Página de busca/categoria (não é página de produto): /busca/, /search,
+// /pesquisa/, /categoria/, /category/, /departamento/, /s?k= (Amazon),
+// ?k=, lista.mercadolivre.com.br. A listagem só é aproveitada quando é a
+// única oferta da loja naquele produto E o título parece título de produto.
+function isListingPage(url) {
   try {
     const u = new URL(url);
-    if (u.hostname.startsWith('lista.')) return false;
-    if (/^\/(s|busca|search|pesquisa)\/?$/.test(u.pathname)) return false;
-    if (u.searchParams.has('k') && !u.pathname.includes('/dp/')) return false;
-    return true;
+    if (u.hostname.startsWith('lista.')) return true;
+    const path = u.pathname.toLowerCase();
+    if (/(^|\/)(busca|search|pesquisa|categoria|category|departamento|ofertas)(\/|$)/.test(path)) return true;
+    if (u.searchParams.has('k')) return true; // Amazon /s?k=, /s?k=...
+    return false;
   } catch { return false; }
+}
+
+// Título genérico: só o nome da loja, "Loja Oficial", "em Promoção" sozinho
+// etc. — não diz qual é o produto, então o resultado é descartado.
+const GENERIC_WORDS = new Set(['loja', 'oficial', 'promocao', 'promoção', 'oferta', 'ofertas', 'em', 'desconto', 'descontos', 'comprar', 'online', 'brasil', 'melhor', 'preco', 'preço', 'menor', 'site']);
+function isGenericTitle(name, store) {
+  const tokens = normalize(name).split(' ').filter(Boolean);
+  if (!tokens.length) return true;
+  const storeTokens = new Set(normalize(store).split(' ').filter(Boolean));
+  const meaningful = tokens.filter((t) => !GENERIC_WORDS.has(t) && !storeTokens.has(t));
+  return meaningful.length === 0;
+}
+
+// Título de produto (para aceitar uma página de listagem como única oferta
+// da loja): depois de tirar o nome da loja e as palavras genéricas, precisa
+// sobrar substância — 3 ou mais palavras, ou 2 palavras com especificação
+// (número/modelo). "Amazon.com.br: air fryer" não passa (só restam 2
+// palavras sem número); "Fritadeira Air Fryer em Oferta" passa.
+function looksLikeProductTitle(name, store) {
+  const storeTokens = new Set(normalize(store).split(' ').filter(Boolean));
+  const drop = new Set([...GENERIC_WORDS, ...storeTokens, 'com', 'br', 'www']);
+  const rest = normalize(name).split(' ').filter((t) => t && !drop.has(t));
+  if (rest.length >= 3) return true;
+  return rest.length === 2 && /\d/.test(rest.join(' '));
+}
+
+// A imagem da API de imagens bate com o produto quando o título/link dela
+// compartilha os tokens do produto (com os tokens de especificação, ex.:
+// 128gb, 4l, ou pelo menos metade das palavras do nome do produto).
+function imageMatchesProduct(img, productName) {
+  const pTokens = new Set(normalize(productName).split(' ').filter((t) => t.length > 1));
+  if (!pTokens.size) return false;
+  const spec = specTokens(productName);
+  const hay = new Set(normalize(`${img.title || ''} ${img.link || ''}`).split(' ').filter(Boolean));
+  let inter = 0;
+  for (const t of pTokens) if (hay.has(t)) inter++;
+  const specHit = [...spec].some((t) => hay.has(t));
+  const sim = inter / pTokens.size;
+  return (spec.size > 0 && specHit && sim >= 0.3) || sim >= 0.5;
 }
 
 // ---------- reescrita de afiliado (TODO botão de compra passa por aqui) ----------
@@ -178,9 +233,14 @@ function affiliateUrl(url, store) {
   } catch { return url; }
 }
 function productAffiliateLink(productName, store) {
-  const key = normalize(productName);
+  // Casa pelo produto inteiro (mesma regra de sameProduct), não por prefixo:
+  // o prefixo de 18 caracteres casava "Fritadeira Elétrica..." com qualquer
+  // air fryer da loja e o botão ia para o produto errado. O nome cadastrado
+  // traz preço/comissão no fim (" — R$ ... — comissão ..."), tirado antes
+  // de comparar para os dígitos do preço não virarem "especificação".
+  const cleanLinkName = (name) => name.split(' — R$')[0].split(' - R$')[0].trim();
   const hit = affiliateLinks.find(
-    (l) => l.store === storeKey(store) && normalize(l.name).includes(key.slice(0, 18)),
+    (l) => l.store === storeKey(store) && sameProduct(cleanLinkName(l.name), productName),
   );
   return hit?.url || null;
 }
@@ -242,6 +302,28 @@ async function serperSearch(query, key) {
     content: r.snippet || '',
     image: r.imageUrl || r.thumbnail || r.image || null,
   }));
+}
+
+// ---------- imagens (Serper Images API) ----------
+// A busca orgânica da Serper não devolve imagem (image sempre null), por
+// isso as fotos vêm daqui: POST https://google.serper.dev/images, mesma
+// chave, 1 consulta extra por busca. Resposta: { images: [{ title,
+// imageUrl, link, ... }] }. O casamento com o produto é feito depois,
+// em imageMatchesProduct.
+async function serperImages(query, key) {
+  const res = await fetch('https://google.serper.dev/images', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-API-KEY': key },
+    body: JSON.stringify({ q: query, gl: 'br', hl: 'pt-br', num: 10 }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`Serper Images HTTP ${res.status}`);
+  const data = await res.json();
+  return (data.images || []).map((r) => ({
+    title: r.title || '',
+    imageUrl: r.imageUrl || '',
+    link: r.link || '',
+  })).filter((r) => r.imageUrl);
 }
 
 // ---------- busca sem chave (fallback DuckDuckGo HTML) ----------
@@ -326,24 +408,63 @@ async function liveSearch(query, key) {
     }
   }
   // Extrai ofertas: só entra o que tem preço explícito no título/conteúdo.
+  // Páginas de busca/categoria e títulos genéricos são filtrados aqui.
   const groups = [];
   for (const r of rows) {
     const store = storeFromUrl(r.url);
-    if (!store || !isProductPage(r.url)) continue;
+    if (!store) continue;
     const price = parsePrice(`${r.title} ${r.content || ''}`);
     if (!price) continue;
     const name = cleanName(r.title);
-    if (!name || name.length < 4) continue;
+    if (!name || name.length < 4 || isGenericTitle(name, store)) continue;
     let g = groups.find((x) => sameProduct(x.name, name));
     if (!g) { g = { name, offers: [] }; groups.push(g); }
     if (r.image && !g.image) g.image = r.image;
-    if (!g.offers.some((o) => o.store === store)) {
-      const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
-      g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
-        mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null });
-    } else {
-      const prev = g.offers.find((o) => o.store === store);
-      if (price < prev.price) prev.price = price;
+    const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
+    g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
+      mlProfile: store === 'Mercado Livre' ? `https://www.mercadolivre.com.br/social/${AFFILIATES.mlProfile}` : null,
+      listing: isListingPage(r.url), title: name });
+  }
+  // Por loja e produto: página de produto vale mais que página de
+  // busca/categoria. A listagem só fica quando é a única oferta da loja
+  // naquele produto e o título parece título de produto.
+  for (const g of groups) {
+    const byStore = new Map();
+    for (const o of g.offers) {
+      const list = byStore.get(o.store) || [];
+      list.push(o);
+      byStore.set(o.store, list);
+    }
+    const kept = [];
+    for (const [store, list] of byStore) {
+      const productPages = list.filter((o) => !o.listing);
+      const pool = productPages.length ? productPages : list.filter((o) => looksLikeProductTitle(o.title, store));
+      if (!pool.length) continue;
+      pool.sort((a, b) => a.price - b.price);
+      kept.push(pool[0]);
+    }
+    g.offers = kept;
+    // Preço absurdo (parcela ou erro de extração): dentro do grupo,
+    // descarta a oferta abaixo de 15% da mediana dos preços do grupo.
+    if (g.offers.length >= 2) {
+      const sorted = g.offers.map((o) => o.price).sort((a, b) => a - b);
+      const mid = Math.floor(sorted.length / 2);
+      const median = sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      g.offers = g.offers.filter((o) => o.price >= 0.15 * median);
+    }
+    // Remove os campos internos antes de devolver.
+    for (const o of g.offers) { delete o.listing; delete o.title; }
+  }
+  // Imagens: 1 consulta extra na API de imagens da Serper (só quando há
+  // chave e há produtos para ilustrar). Casa-se a primeira imagem cujo
+  // título/link bata com o produto; sem correspondência, image fica null.
+  if (key && groups.some((g) => g.offers.length > 0)) {
+    const images = await serperImages(query, key).catch(() => []);
+    for (const g of groups) {
+      if (!g.image) {
+        const hit = images.find((img) => imageMatchesProduct(img, g.name));
+        if (hit) g.image = hit.imageUrl;
+      }
     }
   }
   const products = groups
