@@ -240,6 +240,7 @@ async function serperSearch(query, key) {
     title: r.title || '',
     url: r.link || '',
     content: r.snippet || '',
+    image: r.imageUrl || r.thumbnail || r.image || null,
   }));
 }
 
@@ -335,6 +336,7 @@ async function liveSearch(query, key) {
     if (!name || name.length < 4) continue;
     let g = groups.find((x) => sameProduct(x.name, name));
     if (!g) { g = { name, offers: [] }; groups.push(g); }
+    if (r.image && !g.image) g.image = r.image;
     if (!g.offers.some((o) => o.store === store)) {
       const buyUrl = productAffiliateLink(name, store) || affiliateUrl(r.url, store);
       g.offers.push({ store, price, url: buyUrl, sourceUrl: r.url,
@@ -349,7 +351,7 @@ async function liveSearch(query, key) {
     .map((g) => {
       const offers = g.offers.sort((a, b) => a.price - b.price);
       const lowest = offers[0].price, highest = offers[offers.length - 1].price;
-      return { ...g, offers, lowestPrice: lowest, highestPrice: highest,
+      return { ...g, image: g.image || null, offers, lowestPrice: lowest, highestPrice: highest,
         saving: Math.round((highest - lowest) * 100) / 100, offerCount: offers.length };
     })
     .sort((a, b) => b.saving - a.saving || b.offerCount - a.offerCount || a.lowestPrice - b.lowestPrice)
